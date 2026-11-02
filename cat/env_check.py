@@ -120,6 +120,9 @@ def validate_env() -> EnvReport:
     _check_bool(report, "CAT_INGESTION_SPLIT_OVERSIZED")
     _check_number(report, "CAT_INGESTION_SPLIT_MAX_TOKENS", int, min_value=1)
 
+    # --- plugins --------------------------------------------------------------------------------------------------
+    _check_bool(report, "CAT_PLUGINS_REGISTRY_SEARCH_ENABLED")
+
     # --- CORS / Origin allow-list ---------------------------------------------------------------------------------
     for origin in parse_allowed_origins() or []:
         parsed = urlparse(origin)

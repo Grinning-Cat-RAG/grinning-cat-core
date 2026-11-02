@@ -1,9 +1,9 @@
-import os
 import random
 from typing import List
 import httpx
 
 from cat import PluginRegistry
+from cat.env import get_env_bool
 from cat.log import log
 from cat.looking_glass.models import PluginManifest
 from cat.utils import write_temp_file
@@ -17,15 +17,12 @@ class CheshireCatPluginRegistry(PluginRegistry):
         return "https://grinning-cat-plugins-backend-latest.onrender.com"
 
     async def search_plugins(self, query: str = None) -> List[PluginManifest]:
-        global _registry_search_disabled_logged
-
-        raw = os.getenv("CAT_PLUGINS_REGISTRY_SEARCH_ENABLED")
-        enabled = True if raw is None else raw.strip().lower() in ("1", "true", "yes", "on")
-        if not enabled:
+        if not get_env_bool("CAT_PLUGINS_REGISTRY_SEARCH_ENABLED"):
+            global _registry_search_disabled_logged
             if not _registry_search_disabled_logged:
                 log.info(
-                    "Remote plugins registry search is disabled (CAT_PLUGINS_REGISTRY_SEARCH_ENABLED): "
-                    "only local plugins will be listed"
+                    "Remote plugins registry search is disabled "
+                    "(CAT_PLUGINS_REGISTRY_SEARCH_ENABLED=false); only local plugins will be listed"
                 )
                 _registry_search_disabled_logged = True
             return []
