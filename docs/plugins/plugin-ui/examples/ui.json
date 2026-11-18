@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "plugin_id": "cat_batch",
+  "components": [
+    {
+      "id": "batch-update",
+      "title": "Batch agent update",
+      "icon": "🧪",
+      "destination": "admin_system",
+      "module": "admin/pages/batch_update.py",
+      "permission": {"resource": "SYSTEM", "permission": "READ"},
+      "order": 10
+    },
+    {
+      "id": "agent-tools",
+      "title": "Agent tools",
+      "icon": "🧰",
+      "destination": "admin_agent",
+      "module": "admin/pages/agent_tools.py",
+      "permission": {"resource": "PLUGIN", "permission": "READ"},
+      "order": 20
+    },
+    {
+      "id": "ingest-progress",
+      "title": "Ingest progress",
+      "icon": "⏳",
+      "destination": "instructor",
+      "module": "rita/dist/ingest-progress.js",
+      "slot": "instructor.tab",
+      "launch": {"label": "Ingest", "icon": "⏳", "mode": "panel"},
+      "cat_endpoints": ["GET /custom/cat_batch/ingest_status"],
+      "order": 10
+    },
+    {
+      "id": "student-tools",
+      "title": "Tools",
+      "icon": "🧠",
+      "destination": "chatbot",
+      "module": "rita/dist/student-tools.js",
+      "slot": "chatbot.sidebar",
+      "launch": {"label": "Tools", "icon": "🧠", "mode": "panel"},
+      "cat_endpoints": ["GET /custom/cat_batch/student_status"],
+      "order": 10
+    }
+  ]
+}
