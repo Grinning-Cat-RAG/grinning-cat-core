@@ -1,7 +1,8 @@
 # Plugin UI exports (schema 1)
 
 This document is the canonical contract for UI that a plugin exports to the
-hosts. A plugin declares its UI in a single `ui.json` manifest; the hosts
+hosts. It lives at `docs/plugins/plugin-ui/` in the core repository. A plugin
+declares its UI in a single `ui.json` manifest; the hosts
 (ADMIN and RITA) read that manifest and render the components. The JSON Schema
 in `ui.schema.json` encodes the same rules and is the machine-readable source
 for validation. `examples/ui.json` is the canonical, conformant example.
@@ -230,3 +231,182 @@ not authorize `POST` on the same path, and vice versa.
   Python inside CAT.
 - JS assets are public, like the host bundles.
 - Data is always authenticated.
+
+## Adoption guide
+
+This walkthrough takes a plugin from zero to a visible UI in both hosts. The
+reference implementation is the `plugin_ui_fixture` plugin; copy its shape.
+
+### 1. Create `ui.json`
+
+Put the manifest at the plugin root. It declares the components, one
+`destination` each. This example ships all four destinations:
+
+```json
+{"schema": 1, "plugin_id": "my_plugin",
+ "components": [
+   {"id": "system-tools", "title": "System tools", "icon": "🧪",
+    "destination": "admin_system",
+    "module": "admin/pages/system_tools.py",
+    "permission": {"resource": "SYSTEM", "permission": "READ"}, "order": 10},
+   {"id": "agent-tools", "title": "Agent tools", "icon": "🧰",
+    "destination": "admin_agent",
+    "module": "admin/pages/agent_tools.py",
+    "permission": {"resource": "PLUGIN", "permission": "READ"}, "order": 20},
+   {"id": "ingest-progress", "title": "Ingest progress", "icon": "⏳",
+    "destination": "instructor",
+    "module": "rita/dist/ingest-progress.js", "slot": "instructor.tab",
+    "launch": {"label": "Ingest", "icon": "⏳", "mode": "panel"},
+    "cat_endpoints": ["GET /custom/my_plugin/ingest_status"], "order": 10},
+   {"id": "student-tools", "title": "Tools", "icon": "🧠",
+    "destination": "chatbot",
+    "module": "rita/dist/student-tools.js", "slot": "chatbot.sidebar",
+    "launch": {"label": "Tools", "icon": "🧠", "mode": "panel"},
+    "cat_endpoints": ["GET /custom/my_plugin/student_status"], "order": 10}
+ ]}
+```
+
+`plugin_id` MUST equal the deployed folder name. The field rules are in
+[Manifest shape](#manifest-shape) and [Component fields](#component-fields).
+
+### 2. Add the ADMIN pages
+
+Each `admin_system` / `admin_agent` component points at a `.py` module under
+`admin/pages/`. The module exposes `def render(ctx)` and nothing else at import
+time. CAT imports every `.py` under the plugin folder, so the module MUST be
+import-safe: import `streamlit` (and any `app.*` module) **inside** `render`,
+never at module level, and run no code at import time.
+
+```python
+# admin/pages/agent_tools.py
+def render(ctx):
+    import streamlit as st  # lazy: the host runtime is only present at render time
+
+    st.subheader("Agent tools")
+    st.write(f"Agent: {ctx.agent_id}")
+```
+
+### 3. Add the RITA assets
+
+Each `instructor` / `chatbot` component points at a prebuilt ES module under
+`rita/dist/`. The module exports `mount(target, ctx)` and returns an unmount
+callback:
+
+```js
+// rita/dist/student-tools.js
+export function mount(target, ctx) {
+  const el = document.createElement("div");
+  el.textContent = "Tools";
+  target.appendChild(el);
+  return () => el.remove();
+}
+```
+
+The asset is served from a content-addressed URL; the host hands the ready-made
+URL to the component, so the module never builds it. See
+[Asset digest and public URL](#asset-digest-and-public-url).
+
+### 4. Declare the two settings toggles
+
+If the plugin ships an `instructor` or `chatbot` component, its `Settings` model
+MUST declare the matching boolean. Both default to `True`:
+
+```python
+from pydantic import Field
+from cat.looking_glass.models import PluginSettingsModel
+
+
+class Settings(PluginSettingsModel):
+    ui_instructor_enabled: bool = Field(
+        default=True,
+        title="Show instructor components",
+        description="Enable this plugin's components in the instructor dashboard for this agent.",
+    )
+    ui_chatbot_enabled: bool = Field(
+        default=True,
+        title="Show chatbot components",
+        description="Enable this plugin's components in the student chat (and embedded widget) for this agent.",
+    )
+```
+
+ADMIN renders these two checkboxes with the generic form when the plugin is
+active for the selected agent. The full contract is in
+[Settings contract](#settings-contract-the-two-checkboxes).
+
+### 5. Install and verify
+
+Package the plugin (see [Packaging](#packaging)) and install the zip into the
+CAT plugin folder, or upload it from ADMIN. The folder name is the plugin id.
+Then:
+
+- In ADMIN, select the `system` agent: the `admin_system` component appears. Select
+  any other agent where the plugin is active: the `admin_agent` component appears.
+- In RITA, open the instructor dashboard: the `instructor` component appears in
+  its slot. Open the student chat: the `chatbot` component appears in its slot.
+- The plugin settings form shows the two checkboxes; unchecking one hides that
+  destination's components for the agent.
+
+If a component does not appear, the loader rejected the manifest: the error names
+the offending field (for example a missing `slot` or an unknown key).
+
+## Packaging
+
+A plugin that ships RITA components keeps a Vite project under `rita/` and
+commits the built output to `rita/dist/`.
+
+### Vite project
+
+```
+<plugin>/rita/package.json
+<plugin>/rita/vite.config.ts
+<plugin>/rita/src/<entry>.svelte
+<plugin>/rita/dist/<entry>.js      # committed build output
+```
+
+Build each entry as a **standalone ES module**: set `build.lib` with the entry,
+`formats: ['es']`, and `inlineDynamicImports: true`, and run one build per entry.
+Inlining the dynamic imports guarantees no relative chunk import is emitted: the
+asset URL is content-addressed per file, so a bundle that imports a sibling chunk
+would break. Commit `rita/dist/`; the host serves those files directly and never
+runs a build.
+
+### `.zipignore`
+
+`.zipignore` is the single source of exclusions for the shipped zip. It MUST NOT
+exclude the files the hosts read:
+
+- `ui.json`
+- `admin/`
+- `rita/dist/`
+- `settings.py`
+
+It MUST exclude the development set:
+
+- `rita/src/`
+- `rita/node_modules/`
+- `rita/package*.json`
+- `rita/vite.config.*`
+- `tests/`
+- `pyproject.toml`
+- `Makefile`
+- `package.sh`
+
+### Build order
+
+Build the assets before zipping, in `rita/`:
+
+```bash
+cd rita && npm ci && npm run build && cd ..
+make zip
+```
+
+`npm ci` installs the locked dependencies, `npm run build` writes `rita/dist/`,
+and `make zip` packages the plugin from the `.zipignore` set.
+
+### Shipped-set safety test
+
+The plugin's test suite MUST include a shipped-set safety test that opens the
+built zip and AST-checks every shipped `.py` file: no module-level
+`import streamlit`, no module-level `app.*` import, and no module-level call.
+This catches an ADMIN page that would break the host's eager import. The
+reference test is `plugin_ui_fixture/tests/test_shipped_safety.py`.
