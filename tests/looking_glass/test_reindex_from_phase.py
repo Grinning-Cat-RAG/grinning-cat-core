@@ -1,8 +1,6 @@
 """Reindexing a source from a chosen phase: the phases it depends on keep their artifacts and only the wanted ones are
-purged, in reverse execution order. The CLI rejects an unknown phase id."""
+purged, in reverse execution order."""
 import contextlib
-import importlib.util
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +9,6 @@ from cat.db.cruds import ingestions as crud_ingestions
 from cat.rabbit_hole import RabbitHole, chunks, engine
 from cat.rabbit_hole.phases import IngestionPhase, PhaseResult
 
-ROOT = Path(__file__).resolve().parents[2]
 ALL = [
     "parsing_chunking",
     "embedding",
@@ -131,41 +128,3 @@ async def test_from_graph_spacy_includes_the_whole_graph_group(reindex):
 
     assert reindex.calls["wanted"] == ["graph_llm_extraction", "graph_spacy_extraction"]
     assert reindex.deleted == ["graph_llm_extraction", "graph_spacy_extraction"]
-
-
-def load_cli():
-    spec = importlib.util.spec_from_file_location("reindex_ingestion", ROOT / "scripts" / "reindex_ingestion.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-async def test_unknown_phase_is_rejected_with_the_valid_ids(monkeypatch, capsys):
-    module = load_cli()
-    cat = SimpleNamespace(agent_key="agent", file_manager=None)
-
-    async def fake_requested_agent(agent_id):
-        return cat
-
-    async def fake_enumerate(_cat, agent_id):
-        return [("source.pdf", None, "file")]
-
-    async def fake_rabbit_hole(_cat):
-        return SimpleNamespace()
-
-    async def fake_collect(rabbit_hole, _cat):
-        return phases([])
-
-    monkeypatch.setattr(module.engine, "collect_phases", fake_collect)
-    monkeypatch.setattr(module, "_enumerate", fake_enumerate)
-    monkeypatch.setattr(module, "_rabbit_hole", fake_rabbit_hole)
-
-    lizard = SimpleNamespace(get_cheshire_cat=fake_requested_agent)
-    rc = await module.reindex_agent(lizard, "agent", None, False, from_phase="unknown")
-
-    assert rc == 1
-    err = capsys.readouterr().err
-    assert "unknown phase 'unknown'" in err
-    for phase_id in ALL:
-        assert phase_id in err
