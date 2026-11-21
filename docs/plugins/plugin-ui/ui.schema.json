@@ -65,6 +65,9 @@
           "launch": {
             "$ref": "#/$defs/launch"
           },
+          "rita": {
+            "$ref": "#/$defs/rita"
+          },
           "order": {
             "type": "integer",
             "minimum": 0,
@@ -89,7 +92,8 @@
                 },
                 "slot": false,
                 "cat_endpoints": false,
-                "launch": false
+                "launch": false,
+                "rita": false
               }
             }
           },
@@ -194,6 +198,28 @@
         },
         "mode": {
           "enum": ["panel", "modal"]
+        }
+      }
+    },
+    "rita": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.]{1,63}$"
+          }
+        },
+        "write": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.]{1,63}$"
+          }
         }
       }
     }

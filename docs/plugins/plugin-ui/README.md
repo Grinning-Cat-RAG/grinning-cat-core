@@ -61,7 +61,9 @@ The manifest is a JSON object with exactly three top-level keys:
     "destination": "instructor",
     "module": "rita/dist/ingest-progress.js", "slot": "instructor.tab",
     "launch": {"label": "Ingest", "icon": "⏳", "mode": "panel"},
-    "cat_endpoints": ["GET /custom/cat_batch/ingest_status"], "order": 10},
+    "cat_endpoints": ["GET /custom/cat_batch/ingest_status"],
+    "rita": {"read": ["lti.context", "plugin.settings"],
+             "write": ["plugin.settings.update"]}, "order": 10},
    {"id": "student-tools", "title": "Tools", "icon": "🧠",
     "destination": "chatbot",
     "module": "rita/dist/student-tools.js", "slot": "chatbot.sidebar",
@@ -99,6 +101,7 @@ components.
 | `permission` | conditional | admin destinations | required there, ignored for instructor/chatbot |
 | `cat_endpoints` | conditional | instructor, chatbot | required (may be empty) there, forbidden for admin |
 | `launch` | conditional | instructor, chatbot | required there |
+| `rita` | no | instructor, chatbot | optional capability allowlist, see below |
 | `order` | no | all | integer sort hint, ascending |
 
 ### `module`
@@ -147,6 +150,21 @@ the form `"METHOD /path"`:
 
 `launch` is required for `instructor` and `chatbot` and has the shape
 `{label, icon, mode}` where `mode` is `panel` or `modal`.
+
+### `rita`
+
+`rita` is an OPTIONAL capability allowlist for `instructor` and `chatbot`
+components; it is forbidden for the admin destinations. Its shape is
+`{"read": [capability, ...], "write": [capability, ...]}`, both keys optional,
+`additionalProperties` false, at most 20 entries per list, and each capability
+name MUST match `^[a-z][a-z0-9_.]{1,63}$`. Capability names are host-defined
+(the host publishes the set it implements); the manifest only declares which of
+them this component may call. The allowlist is per component, never per plugin,
+and it carries no token: the host injects the session credential itself, so a
+component never sees or forwards one. The host enforces the declared list on
+every call and applies its own redaction, scheme validation, audit and
+idempotency rules; declaring a capability grants nothing beyond what the host
+already permits for that destination and role.
 
 ## Settings contract (the two checkboxes)
 
