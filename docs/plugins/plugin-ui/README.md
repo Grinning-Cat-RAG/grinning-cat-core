@@ -166,6 +166,46 @@ every call and applies its own redaction, scheme validation, audit and
 idempotency rules; declaring a capability grants nothing beyond what the host
 already permits for that destination and role.
 
+#### v1 capabilities
+
+The host implements a small, closed set of named capabilities. A component may
+only call a name it declared under the matching `read` or `write` list.
+
+| Capability | Kind | Surfaces | Returns |
+| --- | --- | --- | --- |
+| `lti.context` | read | instructor, chatbot | The caller's LTI context (surface, agent id, user id, display name, roles, owned chats). |
+| `agent.config` | read | instructor | `{agentId, metadata}` only. |
+| `plugin.settings` | read | instructor | The resolved plugin's settings for the agent, redacted. |
+| `plugin.settings.update` | write | instructor | The merged settings after a read-merge-write, redacted. |
+
+`agent.config` v1 returns only `{agentId, metadata}`. It does not expose the
+agent name, LLM or vector database: the SDK `AgentOutput` used here carries only
+those two fields, and the host does not invent the rest.
+
+#### Invariants
+
+- **No token in the plugin.** The session credential stays in the host. A
+  component never receives, stores or forwards it; the host attaches it to the
+  outbound call.
+- **Per-component allowlist, validated server-side.** The host re-reads the
+  component's declared `read`/`write` list on every call and rejects a name that
+  is unknown or not declared for that kind. The manifest is a declaration, not a
+  grant.
+- **Redaction with `SUFFIX_TO_CRYPT`.** Any string value whose key contains
+  `_key`, `_secret` or `_password` is masked (`********`) before it leaves the
+  host, recursively through dicts and lists. This mirrors CAT's own masking,
+  because the host's service token does carry plugin write permission.
+- **Writes validated against the plugin `scheme`.** A write may only touch keys
+  the plugin's real settings `scheme` declares; unknown keys and secret-bearing
+  keys are refused. CAT itself ignores unknown keys, so the host enforces this.
+- **Read-merge-write.** CAT's `save_settings` overwrites the whole dict, so a
+  write reads the current settings, merges the validated keys and persists the
+  result, leaving untouched keys intact.
+- **Audit, idempotency and rate limit.** Every call emits one structured audit
+  line (never the payload or a secret). Writes are idempotent for 60 seconds on
+  a server-derived key, so a retry returns the same result and audit id without
+  a second write, and writes are rate limited per session (30 per minute).
+
 ## Settings contract (the two checkboxes)
 
 For EVERY `instructor` or `chatbot` destination a plugin ships, its `Settings`
