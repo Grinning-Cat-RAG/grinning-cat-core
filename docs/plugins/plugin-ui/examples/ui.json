@@ -29,6 +29,10 @@
       "slot": "instructor.tab",
       "launch": {"label": "Ingest", "icon": "⏳", "mode": "panel"},
       "cat_endpoints": ["GET /custom/cat_batch/ingest_status"],
+      "rita": {
+        "read": ["lti.context", "plugin.settings"],
+        "write": ["plugin.settings.update"]
+      },
       "order": 10
     },
     {
