@@ -10,7 +10,7 @@ from cat import utils
 from cat.log import log
 from cat.auth.permissions import AuthPermission, AuthResource
 from cat.db.database import get_async_db, DEFAULT_SYSTEM_KEY
-from cat.exceptions import CustomValidationException, CustomUnauthorizedException
+from cat.exceptions import CustomNotFoundException, CustomValidationException, CustomUnauthorizedException
 from cat.looking_glass.mad_hatter.mad_hatter import MadHatter
 from cat.looking_glass.mad_hatter.plugin import Plugin
 from cat.looking_glass.mad_hatter.registry import PluginRegistry
@@ -236,6 +236,12 @@ async def get_plugins_settings(
             )
 
     return PluginsSettingsResponse(settings=settings)
+
+
+def require_loaded_plugin(plugin_manager: MadHatter, plugin_id: str) -> None:
+    """Raise 404 when the plugin is not loaded for the requested scope."""
+    if plugin_id not in plugin_manager.plugins:
+        raise CustomNotFoundException("Plugin not active")
 
 
 async def get_plugin_settings(plugin_manager: MadHatter, plugin_id: str, agent_id: str, reveal: bool = True) -> GetSettingResponse:
