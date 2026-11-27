@@ -241,6 +241,10 @@ class Settings(PluginSettingsModel):
 - The field is not required when the plugin ships no component for that
   destination.
 
+**Plugin scope.** Per-agent plugin routes answer **400** for the `system` agent
+(use `/plugins/system/*` instead). Plugin settings/details answer **404** when the plugin is not active
+for the requested scope (per-agent or system).
+
 ## Limits
 
 - Manifest `ui.json` MUST be at most 64 KiB.
