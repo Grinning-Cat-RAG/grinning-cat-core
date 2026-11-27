@@ -135,7 +135,7 @@ async def test_plugin_uninstall(secure_client, secure_client_headers, cheshire_c
 
     # GET single plugin info, plugin is not active
     response = await secure_client.get("/plugins/system/details/mock_plugin", headers=secure_client_headers)
-    assert response.json()["detail"] == "Plugin not active"
+    assert response.json()["detail"] == "Plugin not found"
 
     agent_settings = await crud.read(crud_plugins.format_key(agent_id, "mock_plugin"))
     system_settings = await crud.read(crud_plugins.format_key(DEFAULT_SYSTEM_KEY, "mock_plugin"))
