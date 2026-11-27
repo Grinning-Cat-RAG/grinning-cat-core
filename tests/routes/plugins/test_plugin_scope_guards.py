@@ -92,3 +92,15 @@ async def test_system_settings_and_details_of_unloaded_plugin_answer_404(
 
     response = await secure_client.get("/plugins/system/details/mock_plugin", headers=secure_client_headers)
     assert response.status_code == 200
+
+
+async def test_system_settings_and_details_of_non_existent_plugin_answer_404(
+    secure_client, secure_client_headers, cheshire_cat
+):
+    response = await secure_client.get("/plugins/system/settings/ghost_plugin", headers=secure_client_headers)
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Plugin not found"
+
+    response = await secure_client.get("/plugins/system/details/ghost_plugin", headers=secure_client_headers)
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Plugin not found"
