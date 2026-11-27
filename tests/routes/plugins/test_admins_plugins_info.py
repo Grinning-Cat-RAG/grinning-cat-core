@@ -42,4 +42,4 @@ async def test_get_non_existent_plugin(secure_client, secure_client_headers, che
     json = response.json()
 
     assert response.status_code == 404
-    assert json["detail"] == "Plugin not found"
+    assert json["detail"] == "Plugin not active"

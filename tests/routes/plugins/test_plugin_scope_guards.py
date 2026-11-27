@@ -68,3 +68,27 @@ async def test_reset_settings_of_inactive_plugin_still_answers_200(secure_client
 
     assert response.status_code == 200
     assert response.json()["name"] == "mock_plugin"
+
+
+async def test_system_settings_and_details_of_unloaded_plugin_answer_404(
+    lizard, secure_client, secure_client_headers, cheshire_cat
+):
+    # install activates the plugin on the system agent: deactivate it to simulate an unloaded plugin
+    await just_installed_plugin(secure_client, secure_client_headers)
+    await lizard.plugin_manager.deactivate_plugin("mock_plugin")
+
+    response = await secure_client.get("/plugins/system/settings/mock_plugin", headers=secure_client_headers)
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Plugin not active"
+
+    response = await secure_client.get("/plugins/system/details/mock_plugin", headers=secure_client_headers)
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Plugin not active"
+
+    await lizard.plugin_manager.activate_plugin("mock_plugin")
+
+    response = await secure_client.get("/plugins/system/settings/mock_plugin", headers=secure_client_headers)
+    assert response.status_code == 200
+
+    response = await secure_client.get("/plugins/system/details/mock_plugin", headers=secure_client_headers)
+    assert response.status_code == 200

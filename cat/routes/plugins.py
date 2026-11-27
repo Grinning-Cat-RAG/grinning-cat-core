@@ -256,8 +256,7 @@ async def get_lizard_plugin_settings(
     """Returns the default settings of a specific plugin"""
     lizard = info.lizard
     plugin_manager = lizard.plugin_manager
-    if not plugin_manager.plugin_exists(plugin_id):
-        raise CustomNotFoundException("Plugin not found")
+    require_loaded_plugin(plugin_manager, plugin_id)
 
     reveal = has_write_permission(info.user.permissions, AuthResource.SYSTEM)
     return await get_plugin_settings(plugin_manager, plugin_id, lizard.agent_key, reveal=reveal)   # type: ignore[arg-type]
@@ -272,8 +271,7 @@ async def get_lizard_plugin_details(
     plugin_manager = info.lizard.plugin_manager
     plugin_id = slugify(plugin_id, separator="_")
 
-    if not plugin_manager.plugin_exists(plugin_id):
-        raise CustomNotFoundException("Plugin not found")
+    require_loaded_plugin(plugin_manager, plugin_id)
 
     active_plugins = await plugin_manager.load_active_plugins_ids_from_db()
     plugin = plugin_manager.plugins[plugin_id]
