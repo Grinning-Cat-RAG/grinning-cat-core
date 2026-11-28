@@ -30,7 +30,7 @@ The manifest is a JSON object with exactly three top-level keys:
 ```json
 {
   "schema": 1,
-  "plugin_id": "cat_batch",
+  "plugin_id": "cat_bulk_actions",
   "components": [ /* ... */ ]
 }
 ```
@@ -47,7 +47,7 @@ The manifest is a JSON object with exactly three top-level keys:
 ### Canonical example
 
 ```json
-{"schema": 1, "plugin_id": "cat_batch",
+{"schema": 1, "plugin_id": "cat_bulk_actions",
  "components": [
    {"id": "batch-update", "title": "Batch agent update", "icon": "🧪",
     "destination": "admin_system",
@@ -61,14 +61,14 @@ The manifest is a JSON object with exactly three top-level keys:
     "destination": "instructor",
     "module": "rita/dist/ingest-progress.js", "slot": "instructor.tab",
     "launch": {"label": "Ingest", "icon": "⏳", "mode": "panel"},
-    "cat_endpoints": ["GET /custom/cat_batch/ingest_status"],
+    "cat_endpoints": ["GET /custom/bulk/v1/ingest_status"],
     "rita": {"read": ["lti.context", "plugin.settings"],
              "write": ["plugin.settings.update"]}, "order": 10},
    {"id": "student-tools", "title": "Tools", "icon": "🧠",
     "destination": "chatbot",
     "module": "rita/dist/student-tools.js", "slot": "chatbot.sidebar",
     "launch": {"label": "Tools", "icon": "🧠", "mode": "panel"},
-    "cat_endpoints": ["GET /custom/cat_batch/student_status"], "order": 10}
+    "cat_endpoints": ["GET /custom/bulk/v1/student_status"], "order": 10}
  ]}
 ```
 
@@ -141,8 +141,8 @@ the form `"METHOD /path"`:
 - `METHOD` MUST be `GET` or `POST`.
 - `path` MUST start with `/`.
 - `*` is allowed ONLY as the final character and means "prefix with separator":
-  `/custom/batch/v1/*` matches `/custom/batch/v1/x` but NOT
-  `/custom/batch/v1x`.
+  `/custom/bulk/v1/*` matches `/custom/bulk/v1/x` but NOT
+  `/custom/bulk/v1x`.
 - Forbidden in `path`: `://`, `?`, `#`, `..`, `//`, CRLF.
 - The whole entry MUST be at most 512 characters.
 
