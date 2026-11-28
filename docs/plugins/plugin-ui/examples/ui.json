@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "plugin_id": "cat_batch",
+  "plugin_id": "cat_bulk_actions",
   "components": [
     {
       "id": "batch-update",
@@ -28,7 +28,7 @@
       "module": "rita/dist/ingest-progress.js",
       "slot": "instructor.tab",
       "launch": {"label": "Ingest", "icon": "⏳", "mode": "panel"},
-      "cat_endpoints": ["GET /custom/cat_batch/ingest_status"],
+      "cat_endpoints": ["GET /custom/bulk/v1/ingest_status"],
       "rita": {
         "read": ["lti.context", "plugin.settings"],
         "write": ["plugin.settings.update"]
@@ -43,7 +43,7 @@
       "module": "rita/dist/student-tools.js",
       "slot": "chatbot.sidebar",
       "launch": {"label": "Tools", "icon": "🧠", "mode": "panel"},
-      "cat_endpoints": ["GET /custom/cat_batch/student_status"],
+      "cat_endpoints": ["GET /custom/bulk/v1/student_status"],
       "order": 10
     }
   ]
