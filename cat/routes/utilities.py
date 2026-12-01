@@ -12,7 +12,6 @@ from cat.db.models import Setting
 from cat.exceptions import UnknownAgentException
 from cat.log import log
 from cat.routes.routes_utils import startup_app, shutdown_app
-from cat.routes.users import UserMetadata
 import cat.utils as utils
 
 router = APIRouter(tags=["Utilities"], prefix="/utils")
@@ -27,7 +26,7 @@ class AgentMetadata(BaseModel):
 
 
 class AgentUpdateRequest(BaseModel):
-    metadata: Dict | None = Field(default={})
+    metadata: AgentMetadata | None = Field(default={})
 
 
 class AgentCloneRequest(BaseModel):
@@ -40,7 +39,7 @@ class AgentCreateRequest(AgentCloneRequest, AgentUpdateRequest):
 
 class AgentResponse(BaseModel):
     agent_id: str
-    metadata: Dict
+    metadata: AgentMetadata
 
 
 class AgentCreatedResponse(BaseModel):
@@ -61,17 +60,11 @@ class ResetResponse(BaseModel):
     deleted_plugin_folders: bool
 
 
-@router.get("/metadata-schemas")
-async def metadata_schemas(
-    info: AuthorizedInfo = check_permissions(AuthResource.CHESHIRE_CAT, AuthPermission.READ),
-) -> Dict[str, Dict[str, Any]]:
-    """
-    JSON schemas of the agent and user metadata, so clients can suggest the known keys.
-    """
-    return {
-        "agent": AgentMetadata.model_json_schema(),
-        "user": UserMetadata.model_json_schema(),
-    }
+def _metadata_as_dict(metadata: AgentMetadata | Dict[str, Any] | None) -> Dict[str, Any] | None:
+    """Normalize request metadata (a model, or the unvalidated `{}` default) to a plain dict of the keys actually sent."""
+    if metadata is None:
+        return None
+    return AgentMetadata.model_validate(metadata).model_dump(exclude_unset=True)
 
 
 @router.post("/factory/reset", response_model=ResetResponse)
@@ -134,7 +127,7 @@ async def factory_reset(
     )
 
 
-@router.get("/agents", dependencies=[check_permissions(AuthResource.CHESHIRE_CAT, AuthPermission.READ)])
+@router.get("/agents", response_model=List[AgentResponse], response_model_exclude_unset=True, dependencies=[check_permissions(AuthResource.CHESHIRE_CAT, AuthPermission.READ)])
 async def get_agents() -> List[AgentResponse]:
     """
     Get all agents.
@@ -155,7 +148,7 @@ async def agent_create(
     Create a single agent.
     """
     try:
-        await info.lizard.create_cheshire_cat(request.agent_id, request.metadata)
+        await info.lizard.create_cheshire_cat(request.agent_id, _metadata_as_dict(request.metadata))
         return AgentCreatedResponse(created=True)
     except Exception as e:
         log.error(f"Error creating agent: {e}")
@@ -172,7 +165,7 @@ async def agent_update(
     """
     try:
         await crud_settings.upsert_setting_by_name(
-            info.cheshire_cat.agent_key, Setting(name="metadata", value=request.metadata)  # type: ignore[union-attr]
+            info.cheshire_cat.agent_key, Setting(name="metadata", value=_metadata_as_dict(request.metadata))  # type: ignore[union-attr]
         )
         return AgentUpdatedResponse(updated=True)
     except Exception as e:

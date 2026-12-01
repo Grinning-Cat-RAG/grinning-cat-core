@@ -1,4 +1,4 @@
-from typing import List, Dict, Any
+from typing import List, Dict
 from fastapi import APIRouter
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
@@ -23,7 +23,7 @@ class UserMetadata(BaseModel):
 class UserBase(BaseModel):
     username: str = Field(min_length=4)
     permissions: Dict[str, List[str]] = Field(default_factory=get_base_permissions)
-    metadata: Dict[str, Any] | None = Field(default=None)
+    metadata: UserMetadata | None = Field(default=None)
 
     @field_validator("permissions")
     @classmethod
