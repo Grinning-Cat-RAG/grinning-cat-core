@@ -76,6 +76,9 @@ def get_redis_kwargs() -> Dict:
         encoding="utf-8",
         decode_responses=True,
         ssl=tls,
+        # redis-py 8 defaults socket_timeout to 5s; pub/sub listen() would then
+        # raise TimeoutError on idle channels and kill the WebSocket listener.
+        socket_timeout=None,
     )
     if password:
         kwargs["password"] = password
