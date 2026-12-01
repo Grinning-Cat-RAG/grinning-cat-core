@@ -1,6 +1,8 @@
+import inspect
 import pickle
 from datetime import datetime, timedelta, timezone
 from typing import List
+import redis
 from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
 from apscheduler.executors.asyncio import AsyncIOExecutor
 from apscheduler.executors.pool import ProcessPoolExecutor
@@ -13,6 +15,10 @@ from cat import utils
 from cat.log import log
 from cat.db.database import get_sync_db
 from cat.utils import singleton
+
+#: The keyword arguments ``redis.Redis.__init__`` accepts. ``get_connection_kwargs()`` also returns
+#: connection-level keys (e.g. ``himport_registry`` in redis-py 8) that ``Redis.__init__`` rejects.
+_REDIS_CLIENT_KWARGS = frozenset(inspect.signature(redis.Redis.__init__).parameters)
 
 
 class JobStatus(utils.Enum):
@@ -101,11 +107,16 @@ class WhiteRabbit:
         # Get connection kwargs from the existing client, but create a SEPARATE raw (decode_responses=False) connection
         # exclusively for APScheduler's RedisJobStore, which stores pickled binary data and cannot use a UTF-8 decoding
         # client. This avoids any interference with the main client connection used by the rest of the system.
+        connection_kwargs = {
+            key: value
+            for key, value in self._client_db.get_connection_kwargs().items()
+            if key in _REDIS_CLIENT_KWARGS
+        }
         jobstores = {
             "default": _SharedRedisJobStore(
                 jobs_key="white_rabbit:jobs",
                 run_times_key="white_rabbit:run_times",
-                **(self._client_db.get_connection_kwargs() | {"decode_responses": False}),
+                **(connection_kwargs | {"decode_responses": False}),
             )
         }
 

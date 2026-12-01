@@ -24,7 +24,17 @@ def a_node() -> WhiteRabbit:
 
     from cat.core_plugins.white_rabbit import white_rabbit
 
-    with patch.object(white_rabbit, "get_sync_db", lambda: Redis(**get_sync_db().get_connection_kwargs())):
+    def raw_client():
+        # ``get_connection_kwargs()`` also returns connection-level keys (e.g. ``himport_registry`` in
+        # redis-py 8) that ``Redis.__init__`` rejects: keep only the ones it accepts.
+        kwargs = {
+            key: value
+            for key, value in get_sync_db().get_connection_kwargs().items()
+            if key in white_rabbit._REDIS_CLIENT_KWARGS
+        }
+        return Redis(**kwargs)
+
+    with patch.object(white_rabbit, "get_sync_db", raw_client):
         return WhiteRabbit.__wrapped__()
 
 
