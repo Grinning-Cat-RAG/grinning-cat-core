@@ -1,10 +1,10 @@
 import json
+import redis
 from typing import Dict, List
 import tomli
 from fastapi import APIRouter, Body, Depends, Request
 from fastapi_healthz import (
     HealthCheckRegistry,
-    HealthCheckRedis,
     HealthCheckStatusEnum,
     HealthCheckAbstract,
     health_check_route,
@@ -77,6 +77,39 @@ class HealthCheckConfig(HealthCheckAbstract):
         for error in report.errors:
             log.error(f"Health check - invalid configuration: {error}")
         return HealthCheckStatusEnum.UNHEALTHY
+
+
+class HealthCheckRedis(HealthCheckAbstract):
+    """Ping Redis directly: fastapi-healthz's redis extra pins redis<7, which
+    conflicts with the redis 8 client the core requires."""
+
+    def __init__(self, connection_uri: str):
+        self._connection_uri = connection_uri
+
+    @property
+    def service(self) -> str:
+        return "redis"
+
+    @property
+    def connection_uri(self) -> str:
+        return self._connection_uri
+
+    @property
+    def tags(self) -> List[str]:
+        return ["grinning-cat", "redis"]
+
+    @property
+    def comments(self) -> list[str]:
+        return []
+
+    def check_health(self) -> HealthCheckStatusEnum:
+        try:
+            with redis.Redis.from_url(self._connection_uri, socket_timeout=5) as client:
+                client.ping()
+            return HealthCheckStatusEnum.HEALTHY
+        except Exception as e:
+            log.error(f"Health check - redis: {e}")
+            return HealthCheckStatusEnum.UNHEALTHY
 
 
 # Add Health Checks
