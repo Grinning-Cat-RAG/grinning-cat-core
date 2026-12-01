@@ -35,7 +35,6 @@ from cat.rabbit_hole.phases import (
     compute_tags,
     execution_order,
 )
-from cat.services.memory.models import VectorMemoryType
 
 #: Identity of this process: the owner written in the rows it works on.
 BOOT_ID = uuid.uuid4().hex
