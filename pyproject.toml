@@ -25,6 +25,7 @@ dependencies = [
     "httpx",
     "httpx-ws",
     "hypothesis",
+    "jsonschema",
     "langchain",
     "langchain-text-splitters>=1.1.2",
     "lxml",
