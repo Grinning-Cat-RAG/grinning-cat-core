@@ -15,6 +15,11 @@ from cat.utils import sanitize_permissions
 router = APIRouter(tags=["Users"], prefix="/users")
 
 
+class UserMetadata(BaseModel):
+    """Free-form user metadata: no known keys, extra keys are always allowed."""
+    model_config = ConfigDict(extra="allow")
+
+
 class UserBase(BaseModel):
     username: str = Field(min_length=4)
     permissions: Dict[str, List[str]] = Field(default_factory=get_base_permissions)

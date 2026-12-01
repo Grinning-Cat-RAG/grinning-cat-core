@@ -1,8 +1,8 @@
 import os
 import shutil
-from typing import List, Dict
+from typing import Any, List, Dict
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from cat.auth.connection import AuthorizedInfo
 from cat.auth.permissions import AuthPermission, AuthResource, check_permissions
@@ -12,9 +12,18 @@ from cat.db.models import Setting
 from cat.exceptions import UnknownAgentException
 from cat.log import log
 from cat.routes.routes_utils import startup_app, shutdown_app
+from cat.routes.users import UserMetadata
 import cat.utils as utils
 
 router = APIRouter(tags=["Utilities"], prefix="/utils")
+
+
+class AgentMetadata(BaseModel):
+    """Known agent metadata keys; extra keys are always allowed."""
+    description: str | None = None
+    domain: str | None = None
+    public: bool | None = None
+    model_config = ConfigDict(extra="allow")
 
 
 class AgentUpdateRequest(BaseModel):
@@ -50,6 +59,19 @@ class ResetResponse(BaseModel):
     deleted_settings: bool
     deleted_memories: bool
     deleted_plugin_folders: bool
+
+
+@router.get("/metadata-schemas")
+async def metadata_schemas(
+    info: AuthorizedInfo = check_permissions(AuthResource.CHESHIRE_CAT, AuthPermission.READ),
+) -> Dict[str, Dict[str, Any]]:
+    """
+    JSON schemas of the agent and user metadata, so clients can suggest the known keys.
+    """
+    return {
+        "agent": AgentMetadata.model_json_schema(),
+        "user": UserMetadata.model_json_schema(),
+    }
 
 
 @router.post("/factory/reset", response_model=ResetResponse)
