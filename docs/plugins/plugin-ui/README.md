@@ -245,6 +245,37 @@ class Settings(PluginSettingsModel):
 (use `/plugins/system/*` instead). Plugin settings/details answer **404** when the plugin is not active
 for the requested scope (per-agent or system).
 
+## Code fields (JSON/YAML)
+
+ADMIN renders a shared code editor for settings fields that hold structured
+text. Activation is declarative, never heuristic:
+
+- A `str` settings field whose descriptor declares `format: json` or
+  `format: yaml` renders the matching editor, even when the value is empty or
+  single-line (the declaration makes it multiline).
+- A `dict` or `list` settings field renders the JSON editor.
+- Single-line fields and plain multiline prompts without `format` are
+  unchanged.
+
+The content schema travels one of three ways:
+
+- inline on a string field as `x-schema`;
+- as the nested property schema for a factory `object`/`array` field;
+- passed explicitly by an ADMIN page to
+  `ctx.render_code_field(language, value, key=..., schema=..., completions=...)`.
+
+Open schemas use `additionalProperties: true`: unknown keys are suggested,
+never rejected. Plugin-settings nested schemas and `x-schema` are not forwarded
+by the current SDK, so a plugin that needs them must pass the schema explicitly
+(documented limitation).
+
+**Old-ADMIN compatibility.** A plugin page must resolve the helper with
+`getattr(ctx, "render_code_field", None)` and fall back to `st.text_area` when
+it is absent, so the page keeps working against an ADMIN that predates the
+helper.
+
+JavaScript is not supported: only JSON and YAML are recognized.
+
 ## Limits
 
 - Manifest `ui.json` MUST be at most 64 KiB.

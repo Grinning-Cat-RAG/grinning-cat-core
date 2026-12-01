@@ -690,6 +690,8 @@ async def test_reconcile_purges_a_chat_row_whose_conversation_is_gone():
 
     assert [row["source"] for row in purged] == ["chat.pdf"]
     assert await crud_ingestions.get_status("a1", "c1", "chat.pdf") is None
+
+
 def test_source_warnings_are_aggregated_and_normalized():
     row = {
         "completed_phases": {
