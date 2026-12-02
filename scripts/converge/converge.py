@@ -5,6 +5,9 @@ Run directly with the system interpreter (no ``uv`` needed):
 
     python3 scripts/converge/converge.py classify --write
     python3 scripts/converge/converge.py classify --check
+    python3 scripts/converge/converge.py status
+    python3 scripts/converge/converge.py status --json
+    python3 scripts/converge/converge.py check --strict-push --remote-url <url>
 """
 
 from __future__ import annotations
@@ -23,8 +26,15 @@ if _HERE not in sys.path:
 if __name__ == "converge":
     __path__ = [_HERE]
 
-import classify  # noqa: E402  (path set above)
-from manifest import ManifestError, load, validate  # noqa: E402
+try:  # imported as ``converge.converge`` (tests, package mode)
+    from . import classify, cli
+    from .manifest import ManifestError, load, validate
+except ImportError:  # run as a plain script (``python3 converge.py``)
+    _PARENT = os.path.dirname(_HERE)
+    if _PARENT not in sys.path:
+        sys.path.insert(0, _PARENT)
+    from converge import classify, cli  # noqa: E402
+    from converge.manifest import ManifestError, load, validate  # noqa: E402
 
 
 def _cmd_classify(args: argparse.Namespace) -> int:
@@ -119,6 +129,52 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"state overlay path (default: {classify.STATE_PATH})",
     )
     classify_parser.set_defaults(func=_cmd_classify)
+
+    def add_read_args(parser: argparse.ArgumentParser, *, push: bool = False) -> None:
+        parser.add_argument(
+            "--json", action="store_true", help="emit machine-readable JSON"
+        )
+        parser.add_argument(
+            "--manifest", default=classify.MANIFEST_PATH, help="manifest path"
+        )
+        parser.add_argument(
+            "--state", default=None, help="state overlay path (default: next to manifest)"
+        )
+        parser.add_argument(
+            "--deployment-root", default=None, help="override the installed plugins root"
+        )
+        parser.add_argument(
+            "--core-version", default=None, help="override the CAT core version"
+        )
+        parser.add_argument(
+            "--repo", default=None, help="filter by repo name, id, or path"
+        )
+        parser.add_argument(
+            "--plugin", default=None, help="filter by plugin name or installed id"
+        )
+        parser.add_argument(
+            "--remote-url",
+            default=None,
+            help="echo the push target in --json; never triggers network access",
+        )
+        if push:
+            parser.add_argument(
+                "--strict-push",
+                action="store_true",
+                help="only enforce drift.STRICT_PUSH_CHECKS (ignores unpushed)",
+            )
+
+    status_parser = subparsers.add_parser(
+        "status", help="show every repo and its read-only drift findings"
+    )
+    add_read_args(status_parser)
+    status_parser.set_defaults(func=cli.run_status)
+
+    check_parser = subparsers.add_parser(
+        "check", help="print drift findings; exit 1 when any error/warning exists"
+    )
+    add_read_args(check_parser, push=True)
+    check_parser.set_defaults(func=cli.run_check)
 
     return parser
 
