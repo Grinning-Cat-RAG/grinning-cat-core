@@ -38,6 +38,12 @@ def _cmd_classify(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         errors = validate(manifest)
+
+        generated, warnings = classify.classify()
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        errors.extend(classify.diff_manifest(manifest, generated))
+
         if errors:
             print(f"manifest check FAILED ({len(errors)} error(s)):", file=sys.stderr)
             for error in errors:

@@ -63,7 +63,7 @@ class NetworkCache:
     def remote_exists(self, url: str) -> bool:
         if url in self._heads:
             return self._heads[url]
-        result = _run(["git", "ls-remote", url, "HEAD", "refs/heads/*"])
+        result = _run(["git", "-c", "safe.directory=*", "ls-remote", url, "HEAD", "refs/heads/*"])
         if result is None or result.returncode != 0:
             self.warn(f"git ls-remote failed for {url}; using origin fallback")
             self._heads[url] = False
@@ -94,14 +94,14 @@ def _run(args: list[str], timeout: int = 25) -> subprocess.CompletedProcess | No
 
 
 def _git(path: str, *args: str) -> str:
-    result = _run(["git", "-C", path, *args])
+    result = _run(["git", "-c", "safe.directory=*", "-C", path, *args])
     if result is None or result.returncode != 0:
         return ""
     return result.stdout.strip()
 
 
 def _resolve_default_branch(url: str, cache: NetworkCache) -> str:
-    result = _run(["git", "ls-remote", "--symref", url, "HEAD"])
+    result = _run(["git", "-c", "safe.directory=*", "ls-remote", "--symref", url, "HEAD"])
     if result is not None and result.returncode == 0:
         for line in result.stdout.splitlines():
             if line.startswith("ref:"):
@@ -109,7 +109,7 @@ def _resolve_default_branch(url: str, cache: NetworkCache) -> str:
                 if ref.startswith("refs/heads/"):
                     return ref[len("refs/heads/") :]
     for branch in ("main", "master"):
-        result = _run(["git", "ls-remote", "--heads", url, branch])
+        result = _run(["git", "-c", "safe.directory=*", "ls-remote", "--heads", url, branch])
         if result is not None and result.returncode == 0 and result.stdout.strip():
             return branch
     cache.warn(f"could not resolve default branch for {url}; falling back to 'main'")
@@ -418,3 +418,60 @@ def summary(repos: list[Repo]) -> dict[str, int]:
     for repo in repos:
         counts[repo.kind] = counts.get(repo.kind, 0) + 1
     return counts
+
+
+def _under(path: str, root: str) -> bool:
+    try:
+        path_real = os.path.realpath(path)
+        root_real = os.path.realpath(root)
+        return os.path.commonpath([path_real, root_real]) == root_real
+    except ValueError:
+        return False
+
+
+def diff_manifest(manifest: Any, generated: list[Repo]) -> list[str]:
+    """Compare the on-disk fleet with a loaded manifest (read-only).
+
+    Detects local repos missing from the manifest, manifest repos whose path
+    vanished without a ``moved_to`` overlay, and changed identity fields.
+    """
+    errors: list[str] = []
+    generated_by_name = {repo.name: repo for repo in generated}
+    manifest_by_name = {repo.name: repo for repo in manifest.repos}
+
+    for repo in generated:
+        if repo.name in manifest_by_name:
+            continue
+        if _under(repo.path, DEPLOYMENT_ROOT):
+            errors.append(
+                f"{repo.name}: deployed plugin on disk is absent from the manifest"
+            )
+        else:
+            errors.append(
+                f"{repo.name}: local repo on disk is absent from the manifest"
+            )
+
+    for repo in manifest.repos:
+        if repo.is_skipped():
+            continue
+        other = generated_by_name.get(repo.name)
+        if other is None:
+            if not os.path.exists(repo.path):
+                errors.append(
+                    f"{repo.name}: path no longer exists and has no moved_to: "
+                    f"{repo.path}"
+                )
+            else:
+                errors.append(
+                    f"{repo.name}: listed in manifest but not discovered on disk"
+                )
+            continue
+        for field in ("installed_id", "kind", "status"):
+            current = getattr(repo, field)
+            fresh = getattr(other, field)
+            if current != fresh:
+                errors.append(
+                    f"{repo.name}: {field} changed from {current!r} to {fresh!r}"
+                )
+
+    return errors
