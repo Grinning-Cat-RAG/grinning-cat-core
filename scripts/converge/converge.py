@@ -17,6 +17,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+# When this directory itself is on ``PYTHONPATH`` the interpreter imports
+# ``converge.py`` as a plain module; expose it as a package so the documented
+# ``from converge.manifest import load`` invocation keeps working.
+if __name__ == "converge":
+    __path__ = [_HERE]
+
 import classify  # noqa: E402  (path set above)
 from manifest import ManifestError, load, validate  # noqa: E402
 
