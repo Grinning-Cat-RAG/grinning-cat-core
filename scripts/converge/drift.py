@@ -18,24 +18,9 @@ import tomllib
 from dataclasses import dataclass
 
 from . import gitops
+from .common import EXCLUDES as EXCLUDES
+from .common import is_excluded, normalize_path
 from .manifest import Manifest, Repo
-
-# Directory prefixes (with trailing slash) and the ``*.zip`` glob that are
-# ignored on both sides of the installed-tree comparison.
-EXCLUDES: frozenset[str] = frozenset(
-    {
-        "tests/",
-        ".git/",
-        ".venv/",
-        "__pycache__/",
-        ".omo/",
-        ".opencode/",
-        ".idea/",
-        ".ruff_cache/",
-        "node_modules/",
-        "*.zip",
-    }
-)
 
 # Checks the pre-push hook enforces.  ``unpushed`` is deliberately absent: at
 # push time being ahead of the remote is the expected state.  So is
@@ -49,10 +34,6 @@ STRICT_PUSH_CHECKS: frozenset[str] = frozenset(
         "installed_missing",
     }
 )
-
-_EXCLUDED_DIR_NAMES = {
-    entry.rstrip("/") for entry in EXCLUDES if entry.endswith("/")
-}
 
 _CORE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 _MAX_DETAIL_PATHS = 10
@@ -68,25 +49,6 @@ class Finding:
     detail: str
 
 
-def _normalize(relative_path: str) -> str:
-    path = relative_path.replace(os.sep, "/")
-    while path.startswith("./"):
-        path = path[2:]
-    return path
-
-
-def _is_excluded(relative_path: str, *, is_dir: bool = False) -> bool:
-    path = _normalize(relative_path)
-    if is_dir:
-        return path.rstrip("/") in _EXCLUDED_DIR_NAMES
-    if path.endswith(".zip"):
-        return True
-    for prefix in _EXCLUDED_DIR_NAMES:
-        if path == prefix or path.startswith(prefix + "/"):
-            return True
-    return False
-
-
 def _summarize(paths: list[str]) -> str:
     ordered = sorted(paths)
     shown = ordered[:_MAX_DETAIL_PATHS]
@@ -100,8 +62,8 @@ def _archive_hashes(raw: bytes) -> dict[str, str]:
         for member in archive.getmembers():
             if not member.isfile():
                 continue
-            name = _normalize(member.name)
-            if _is_excluded(name):
+            name = normalize_path(member.name)
+            if is_excluded(name):
                 continue
             handle = archive.extractfile(member)
             if handle is None:
@@ -114,12 +76,12 @@ def _installed_hashes(root: str) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
-            name for name in dirnames if not _is_excluded(name, is_dir=True)
+            name for name in dirnames if not is_excluded(name, is_dir=True)
         ]
         for filename in filenames:
             absolute = os.path.join(dirpath, filename)
-            relative = _normalize(os.path.relpath(absolute, root))
-            if _is_excluded(relative):
+            relative = normalize_path(os.path.relpath(absolute, root))
+            if is_excluded(relative):
                 continue
             try:
                 with open(absolute, "rb") as handle:
