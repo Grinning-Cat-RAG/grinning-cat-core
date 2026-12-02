@@ -74,3 +74,22 @@ dev:  ## Build the hardened image (Dockerfile:dhi) tagged for development, pulli
 		--build-arg HTTPS_PROXY=$(BUILD_PROXY) \
 		--build-arg NO_PROXY=$(BUILD_NO_PROXY)
 
+##@ Converge tooling (local repos <-> deployed plugins <-> GitHub)
+
+# Interpreter that has the converge dependencies (override with CONVERGE_PYTHON=...).
+CONVERGE_PYTHON ?= .venv/bin/python
+CONVERGE := $(CONVERGE_PYTHON) scripts/converge/converge.py
+# Extra args forwarded to the converge subcommand, e.g. `make converge-status args="--json"`.
+args ?=
+
+.PHONY: converge-status converge-check converge-classify
+
+converge-status:  ## Show every repo and its drift findings [args="--json"].
+	@$(CONVERGE) status $(args)
+
+converge-check:  ## Print drift findings; exit 1 on drift, 0 when clean [args="--strict-push"].
+	@$(CONVERGE) check $(args)
+
+converge-classify:  ## Discover/classify the fleet and generate the local manifest [args="--write"].
+	@$(CONVERGE) classify $(args)
+
