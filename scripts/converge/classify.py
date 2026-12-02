@@ -4,8 +4,11 @@ Discovery covers every git repository under ``/root/git/plugins`` plus the
 four top-level repositories (core, admin, SDK, RITA).  Deployed plugin
 directories without a local source are recorded as ``kind=external``.
 
-Networking is limited to the classification step (``git ls-remote``); all
-failures degrade gracefully to an origin-based decision plus a warning.
+Networking is limited to the classification step.  The Grinning-Cat-RAG
+counterpart of a DEH-RAG origin is probed over SSH, with ``gh repo view`` as a
+definitive "does it exist" tie-breaker.  A probe that fails for network/auth
+reasons yields ``status=unresolved`` instead of being mistaken for "no upstream
+counterpart".
 """
 
 from __future__ import annotations
@@ -16,12 +19,20 @@ import subprocess
 from datetime import datetime, timezone
 from typing import Any
 
-from manifest import (
-    MANIFEST_VERSION,
-    Repo,
-    ensure_state_file,
-    write_manifest,
-)
+try:  # imported as ``converge.classify`` (tests, package mode)
+    from .manifest import (
+        MANIFEST_VERSION,
+        Repo,
+        ensure_state_file,
+        write_manifest,
+    )
+except ImportError:  # run as a plain script (``python3 converge.py``)
+    from manifest import (  # type: ignore[no-redef]
+        MANIFEST_VERSION,
+        Repo,
+        ensure_state_file,
+        write_manifest,
+    )
 
 PLUGINS_ROOT = "/root/git/plugins"
 DEPLOYMENT_ROOT = "/root/DEV/data/grinning/plugins"
@@ -47,10 +58,10 @@ _GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0")
 
 
 class NetworkCache:
-    """Small cache for ``git ls-remote`` so each remote is queried once."""
+    """Small cache for remote probes so each remote is queried once."""
 
     def __init__(self) -> None:
-        self._heads: dict[str, bool] = {}
+        self._probe: dict[str, str] = {}
         self._symref: dict[str, str] = {}
         self.warnings: list[str] = []
         self._warned: set[str] = set()
@@ -60,16 +71,46 @@ class NetworkCache:
             self.warnings.append(message)
             self._warned.add(message)
 
+    def remote_probe(self, url: str) -> str:
+        """Return ``exists``, ``missing`` or ``error`` for ``url``.
+
+        ``missing`` is only returned when the remote is *definitively* absent
+        (``git ls-remote`` reports "repository not found", or ``gh repo view``
+        returns a 404).  Any auth/network failure is ``error`` so callers never
+        confuse it with "there is no upstream".
+        """
+        if url in self._probe:
+            return self._probe[url]
+        outcome = self._probe_uncached(url)
+        self._probe[url] = outcome
+        return outcome
+
+    def _probe_uncached(self, url: str) -> str:
+        result = _run(
+            ["git", "-c", "safe.directory=*", "ls-remote", url, "HEAD", "refs/heads/*"]
+        )
+        if result is not None and result.returncode == 0:
+            return "exists"
+
+        slug = _slug(url)
+        if slug is not None:
+            gh = _run(["gh", "repo", "view", f"{slug[1]}/{slug[2]}", "--json", "name"])
+            if gh is not None:
+                if gh.returncode == 0:
+                    # SSH failed but the repo is real (auth/network on SSH only).
+                    return "exists"
+                if _looks_missing(gh.stderr):
+                    return "missing"
+                return "error"
+
+        if result is not None and _looks_missing(result.stderr):
+            return "missing"
+        self.warn(f"could not determine whether {url} exists; marking unresolved")
+        return "error"
+
     def remote_exists(self, url: str) -> bool:
-        if url in self._heads:
-            return self._heads[url]
-        result = _run(["git", "-c", "safe.directory=*", "ls-remote", url, "HEAD", "refs/heads/*"])
-        if result is None or result.returncode != 0:
-            self.warn(f"git ls-remote failed for {url}; using origin fallback")
-            self._heads[url] = False
-            return False
-        self._heads[url] = bool(result.stdout.strip())
-        return self._heads[url]
+        """Backward-compatible boolean view (``error`` counts as absent)."""
+        return self.remote_probe(url) == "exists"
 
     def default_branch(self, url: str) -> str:
         if url in self._symref:
@@ -154,6 +195,27 @@ def _https(slug: tuple[str, str, str]) -> str:
     return f"https://{host}/{org}/{name}"
 
 
+def _ssh(slug: tuple[str, str, str]) -> str:
+    host, org, name = slug
+    return f"git@{host}:{org}/{name}.git"
+
+
+# ``git ls-remote`` / ``gh`` phrases that mean "the repository truly does not
+# exist", as opposed to an auth or network failure.  Kept narrow on purpose:
+# a broad ``not found`` match would swallow genuine credential errors.
+_MISSING_MARKERS = (
+    "repository not found",
+    "does not appear to be a git repository",
+    "no such repository",
+    "could not resolve to a repository",
+)
+
+
+def _looks_missing(stderr: str | None) -> bool:
+    text = (stderr or "").lower()
+    return any(marker in text for marker in _MISSING_MARKERS)
+
+
 def _normalize_url(url: str) -> str:
     slug = _slug(url)
     return _https(slug) if slug else ""
@@ -214,22 +276,47 @@ def _classify_status(
     origin: str,
     cache: NetworkCache,
 ) -> tuple[str, str, str]:
-    """Return ``(status, canonical_url, upstream_url)``."""
+    """Return ``(status, canonical_url, upstream_url)``.
+
+    Three outcomes per origin, never collapsing "check failed" into "absent":
+
+    * Grinning-Cat-RAG origin: ``canonical`` when the repo exists, otherwise
+      ``unresolved`` (a canonical repo that no longer exists is not canonical).
+    * DEH-RAG origin: ``obsolete-fork`` when the Grinning-Cat-RAG counterpart
+      exists, ``canonical`` only when it is *definitively* absent (DEH-RAG-born),
+      and ``unresolved`` when the probe failed (network/auth).
+    * Anything else: ``third-party``.
+    """
     slug = _slug(origin)
     if slug is None:
         cache.warn(f"{name}: no origin remote; classified as third-party")
         return "third-party", "", ""
 
-    host, org, repo = slug
+    _host, org, repo = slug
+
     if org == "Grinning-Cat-RAG":
-        return "canonical", _https(slug), ""
+        outcome = cache.remote_probe(_ssh(slug))
+        if outcome == "exists":
+            return "canonical", _https(slug), ""
+        if outcome == "missing":
+            cache.warn(
+                f"{name}: origin {origin!r} does not exist; marking unresolved"
+            )
+        return "unresolved", "", ""
 
     if org == "DEH-RAG":
         upstream_slug = ("github.com", "Grinning-Cat-RAG", repo)
         upstream = _https(upstream_slug)
-        if cache.remote_exists(upstream):
+        outcome = cache.remote_probe(_ssh(upstream_slug))
+        if outcome == "exists":
             return "obsolete-fork", upstream, upstream
-        return "canonical", _https(slug), ""
+        if outcome == "missing":
+            return "canonical", _https(slug), ""
+        cache.warn(
+            f"{name}: could not verify Grinning-Cat-RAG counterpart "
+            f"{upstream!r}; marking unresolved (not canonical)"
+        )
+        return "unresolved", "", upstream
 
     cache.warn(f"{name}: origin {origin!r} is not DEH-RAG/Grinning-Cat-RAG")
     return "third-party", "", ""
@@ -417,6 +504,13 @@ def summary(repos: list[Repo]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for repo in repos:
         counts[repo.kind] = counts.get(repo.kind, 0) + 1
+    return counts
+
+
+def status_summary(repos: list[Repo]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for repo in repos:
+        counts[repo.status] = counts.get(repo.status, 0) + 1
     return counts
 
 

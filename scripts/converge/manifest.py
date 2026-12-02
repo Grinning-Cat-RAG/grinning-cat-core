@@ -33,6 +33,7 @@ VALID_STATUSES = {
     "canonical",
     "obsolete-fork",
     "third-party",
+    "unresolved",
 }
 
 REQUIRED_FIELDS = (
