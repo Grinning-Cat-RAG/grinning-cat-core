@@ -82,7 +82,9 @@ CONVERGE := $(CONVERGE_PYTHON) scripts/converge/converge.py
 # Extra args forwarded to the converge subcommand, e.g. `make converge-status args="--json"`.
 args ?=
 
-.PHONY: converge-status converge-check converge-classify
+.PHONY: converge-status converge-check converge-classify converge-install \
+	converge-publish converge-release converge-sync converge-obsolete \
+	converge-cleanup converge-hooks-install converge-hooks-uninstall
 
 converge-status:  ## Show every repo and its drift findings [args="--json"].
 	@$(CONVERGE) status $(args)
@@ -92,4 +94,28 @@ converge-check:  ## Print drift findings; exit 1 on drift, 0 when clean [args="-
 
 converge-classify:  ## Discover/classify the fleet and generate the local manifest [args="--write"].
 	@$(CONVERGE) classify $(args)
+
+converge-install:  ## Install committed plugins into the deployment (dry-run; add args="--yes").
+	@$(CONVERGE) install $(args)
+
+converge-publish:  ## Push a feat/* branch to canonical (dry-run; add args="--repo <name> --yes").
+	@$(CONVERGE) publish $(args)
+
+converge-release:  ## Tag the merged commit (dry-run; add args="--repo <name> --yes").
+	@$(CONVERGE) release $(args)
+
+converge-sync:  ## Report ahead/behind vs canonical (add args="--repo <name> --rebase --yes").
+	@$(CONVERGE) sync-upstream $(args)
+
+converge-obsolete:  ## Mark a fully-upstreamed obsolete-fork (add args="--repo <name> --yes").
+	@$(CONVERGE) mark-obsolete $(args)
+
+converge-cleanup:  ## Move obsolete repos into _obsolete/ (dry-run; add args="--yes").
+	@$(CONVERGE) cleanup $(args)
+
+converge-hooks-install:  ## Point plugin repos at the shared pre-push hook (add args="--yes").
+	@$(CONVERGE) hooks install $(args)
+
+converge-hooks-uninstall:  ## Restore each repo's prior core.hooksPath (add args="--yes").
+	@$(CONVERGE) hooks uninstall $(args)
 
