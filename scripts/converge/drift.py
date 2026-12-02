@@ -4,6 +4,14 @@ The functions here only inspect state: local git metadata, the committed tree
 (``git archive``) and the deployed plugin directory.  They never write, never
 touch the network, and never import CAT or a plugin.  Every check is expressed
 as a :class:`Finding` so the CLI can render/exit-code it uniformly.
+
+Runtime-mutated files (``pyproject.toml``, ``uv.lock``, ``.requirements_hash``
+and the other artifacts listed in :data:`common.RUNTIME_MUTATED`) are ignored
+by the installed-vs-source comparison: the plugin loader rewrites them in the
+installed tree, so comparing them would report false drift.  They are still
+copied by :mod:`install` — the exclusion is drift-only, not an install filter.
+The tradeoff is that a real source change to ``pyproject.toml`` is not flagged
+by ``converge check``; ship it with ``converge install``.
 """
 
 from __future__ import annotations
@@ -19,7 +27,7 @@ from dataclasses import dataclass
 
 from . import gitops
 from .common import EXCLUDES as EXCLUDES
-from .common import is_excluded, normalize_path
+from .common import is_excluded, is_runtime_mutated, normalize_path
 from .manifest import Manifest, Repo
 
 # Checks the pre-push hook enforces.  ``unpushed`` is deliberately absent: at
@@ -63,7 +71,7 @@ def _archive_hashes(raw: bytes) -> dict[str, str]:
             if not member.isfile():
                 continue
             name = normalize_path(member.name)
-            if is_excluded(name):
+            if is_excluded(name) or is_runtime_mutated(name):
                 continue
             handle = archive.extractfile(member)
             if handle is None:
@@ -81,7 +89,7 @@ def _installed_hashes(root: str) -> dict[str, str]:
         for filename in filenames:
             absolute = os.path.join(dirpath, filename)
             relative = normalize_path(os.path.relpath(absolute, root))
-            if is_excluded(relative):
+            if is_excluded(relative) or is_runtime_mutated(relative):
                 continue
             try:
                 with open(absolute, "rb") as handle:
