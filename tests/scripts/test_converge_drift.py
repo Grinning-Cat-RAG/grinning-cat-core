@@ -8,13 +8,10 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
-
-import pytest
 
 _CORE_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS = _CORE_ROOT / "scripts"
