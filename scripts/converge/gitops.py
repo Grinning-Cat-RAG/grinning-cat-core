@@ -116,6 +116,47 @@ def ls_tree(path: str | os.PathLike[str], ref: str) -> list[str]:
     return [line for line in result.stdout.splitlines() if line]
 
 
+def status_porcelain(path: str | os.PathLike[str]) -> list[str]:
+    """Return the raw ``git status --porcelain`` lines (empty when clean)."""
+    result = _run(path, ("status", "--porcelain"))
+    if result.returncode != 0:
+        return []
+    return [line for line in result.stdout.splitlines() if line]
+
+
+def ls_files(path: str | os.PathLike[str]) -> list[str]:
+    """Return the paths tracked in the index (``git ls-files``)."""
+    result = _run(path, ("ls-files", "-z"), text=False)
+    if result.returncode != 0:
+        return []
+    return [entry for entry in result.stdout.decode("utf-8", "replace").split("\0") if entry]
+
+
+def export_ignored_paths(path: str | os.PathLike[str]) -> list[str]:
+    """Return tracked paths marked ``export-ignore`` in ``.gitattributes``.
+
+    Runs ``git check-attr export-ignore`` over the tracked files in bounded
+    chunks (to stay below ``ARG_MAX``).  Attribute values ``unspecified`` and
+    ``unset`` are not ignored; any other value (``set``, ``true``, ...) is.
+    """
+    files = ls_files(path)
+    ignored: list[str] = []
+    chunk_size = 400
+    for start in range(0, len(files), chunk_size):
+        chunk = files[start : start + chunk_size]
+        result = _run(
+            path, ("check-attr", "-z", "export-ignore", "--", *chunk), text=False
+        )
+        if result.returncode != 0:
+            continue
+        fields = result.stdout.decode("utf-8", "replace").split("\0")
+        for index in range(0, len(fields) - 2, 3):
+            candidate, _attribute, value = fields[index : index + 3]
+            if candidate and value not in ("unspecified", "unset", ""):
+                ignored.append(candidate)
+    return ignored
+
+
 def has_tag(path: str | os.PathLike[str], tag: str) -> bool:
     """Return ``True`` when ``tag`` exists locally."""
     result = _run(path, ("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"))
