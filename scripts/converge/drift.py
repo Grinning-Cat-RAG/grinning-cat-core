@@ -38,7 +38,8 @@ EXCLUDES: frozenset[str] = frozenset(
 )
 
 # Checks the pre-push hook enforces.  ``unpushed`` is deliberately absent: at
-# push time being ahead of the remote is the expected state.
+# push time being ahead of the remote is the expected state.  So is
+# ``version_not_tagged``: release hygiene is reported but never blocks a push.
 STRICT_PUSH_CHECKS: frozenset[str] = frozenset(
     {
         "dirty",
@@ -46,7 +47,6 @@ STRICT_PUSH_CHECKS: frozenset[str] = frozenset(
         "branch",
         "installed_content_mismatch",
         "installed_missing",
-        "version_not_tagged",
     }
 )
 
