@@ -215,7 +215,8 @@ def test_strict_push_tolerates_missing_version_tag(tmp_path: Path, capsys) -> No
     assert _run(["check", "--manifest", str(manifest), "--strict-push"]) == 0
     assert "version_not_tagged" not in capsys.readouterr().out
 
-    assert _run(["check", "--manifest", str(manifest)]) == 1
+    # Release hygiene is reported but never blocks a managed plugin either.
+    assert _run(["check", "--manifest", str(manifest)]) == 0
     assert "version_not_tagged" in capsys.readouterr().out
 
 

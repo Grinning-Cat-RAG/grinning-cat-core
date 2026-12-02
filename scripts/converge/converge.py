@@ -176,7 +176,119 @@ def build_parser() -> argparse.ArgumentParser:
     add_read_args(check_parser, push=True)
     check_parser.set_defaults(func=cli.run_check)
 
+    def add_write_args(
+        parser: argparse.ArgumentParser,
+        *,
+        repo_required: bool = False,
+        repo_optional: bool = True,
+    ) -> None:
+        parser.add_argument(
+            "--json", action="store_true", help="emit machine-readable JSON"
+        )
+        parser.add_argument(
+            "--manifest", default=classify.MANIFEST_PATH, help="manifest path"
+        )
+        parser.add_argument(
+            "--state", default=None, help="state overlay path (default: next to manifest)"
+        )
+        parser.add_argument(
+            "--yes",
+            action="store_true",
+            help="perform the change (default is a read-only dry run)",
+        )
+        if repo_required:
+            parser.add_argument(
+                "--repo", required=True, help="repo name, installed id, or path"
+            )
+        elif repo_optional:
+            parser.add_argument(
+                "--repo", default=None, help="limit the action to one repo"
+            )
+
+    install_parser = subparsers.add_parser(
+        "install",
+        help="copy committed plugin sources into the deployment (dry-run default)",
+    )
+    add_write_args(install_parser)
+    install_parser.add_argument(
+        "--restore", default=None, help="restore a backup timestamp instead of installing"
+    )
+    install_parser.add_argument(
+        "--allow-dirty", action="store_true", help="install from HEAD despite a dirty tree"
+    )
+    install_parser.add_argument(
+        "--ref", default="HEAD", help="git ref to install (default: HEAD)"
+    )
+    install_parser.add_argument(
+        "--backup-root", default=None, help="override the plugin backup root"
+    )
+    install_parser.add_argument(
+        "--deployment-root", default=None, help="override the installed plugins root"
+    )
+    install_parser.set_defaults(func=cli.run_install)
+
+    publish_parser = subparsers.add_parser(
+        "publish", help="push a feat/* branch to canonical and report the PR URL"
+    )
+    add_write_args(publish_parser, repo_required=True)
+    publish_parser.add_argument(
+        "--open-pr", action="store_true", help="run `gh pr create` after pushing"
+    )
+    publish_parser.add_argument(
+        "--add-remote", action="store_true", help="create a missing canonical remote"
+    )
+    publish_parser.add_argument(
+        "--run-tests", action="store_true", help="run plugin tests before pushing"
+    )
+    publish_parser.set_defaults(func=cli.run_publish)
+
+    release_parser = subparsers.add_parser(
+        "release", help="tag the merged commit with v<plugin.json version>"
+    )
+    add_write_args(release_parser, repo_required=True)
+    release_parser.set_defaults(func=cli.run_release)
+
+    sync_parser = subparsers.add_parser(
+        "sync-upstream", help="report (or rebase onto) canonical/<default>"
+    )
+    add_write_args(sync_parser, repo_required=True)
+    sync_parser.add_argument(
+        "--rebase", action="store_true", help="rebase onto canonical/<default> (needs --yes)"
+    )
+    sync_parser.set_defaults(func=cli.run_sync_upstream)
+
+    obsolete_parser = subparsers.add_parser(
+        "mark-obsolete", help="mark a fully-upstreamed obsolete-fork as obsolete"
+    )
+    add_write_args(obsolete_parser, repo_required=True)
+    obsolete_parser.set_defaults(func=cli.run_mark_obsolete)
+
+    cleanup_parser = subparsers.add_parser(
+        "cleanup", help="move obsolete repos into _obsolete/ (dry-run default)"
+    )
+    add_write_args(cleanup_parser, repo_optional=False)
+    cleanup_parser.add_argument(
+        "--obsolete-root", default=None, help="override the _obsolete root"
+    )
+    cleanup_parser.set_defaults(func=cli.run_cleanup)
+
+    hooks_parser = subparsers.add_parser(
+        "hooks", help="install/uninstall the shared converge pre-push hook"
+    )
+    hooks_sub = hooks_parser.add_subparsers(dest="hooks_command", required=True)
+    for name, help_text, func in (
+        ("install", "point each plugin repo at the shared pre-push hook", cli.run_hooks_install),
+        ("uninstall", "restore each repo's prior core.hooksPath", cli.run_hooks_uninstall),
+    ):
+        hook_parser = hooks_sub.add_parser(name, help=help_text)
+        add_write_args(hook_parser, repo_optional=False)
+        hook_parser.add_argument(
+            "--hooks-dir", default=cli.hooks.DEFAULT_HOOKS_DIR, help="shared hooks directory"
+        )
+        hook_parser.set_defaults(func=func)
+
     return parser
+
 
 
 def main(argv: list[str] | None = None) -> int:
