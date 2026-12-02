@@ -145,7 +145,6 @@ def test_excludes_and_strict_push_contract() -> None:
             "branch",
             "installed_content_mismatch",
             "installed_missing",
-            "version_not_tagged",
         }
     )
 

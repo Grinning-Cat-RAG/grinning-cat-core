@@ -21,7 +21,7 @@ _SCRIPTS = _CORE_ROOT / "scripts"
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
-from converge import cli, converge, drift, gitops  # noqa: E402
+from converge import cli, converge, gitops  # noqa: E402
 from converge.manifest import Repo  # noqa: E402
 
 CONVERGE_PY = _SCRIPTS / "converge" / "converge.py"
@@ -196,6 +196,27 @@ def test_strict_push_excludes_unpushed(tmp_path: Path, capsys) -> None:
 
     assert _run(["check", "--manifest", str(manifest), "--strict-push"]) == 0
     assert "unpushed" not in capsys.readouterr().out
+
+
+def test_strict_push_tolerates_missing_version_tag(tmp_path: Path, capsys) -> None:
+    repo = _make_repo(tmp_path, version=None)
+    (repo / "plugin.json").write_text(
+        json.dumps({"version": "1.0.0"}) + "\n", encoding="utf-8"
+    )
+    _git(repo, "add", "plugin.json")
+    _git(repo, "commit", "-m", "add version")
+    _set_remote_ref(repo)
+    deploy = tmp_path / "deploy"
+    _install_from_head(repo, deploy / "cat_foo")
+    manifest = _write_manifest(
+        tmp_path / "converge.toml", deploy, [_repo_entry(repo)]
+    )
+
+    assert _run(["check", "--manifest", str(manifest), "--strict-push"]) == 0
+    assert "version_not_tagged" not in capsys.readouterr().out
+
+    assert _run(["check", "--manifest", str(manifest)]) == 1
+    assert "version_not_tagged" in capsys.readouterr().out
 
 
 def test_json_payloads_are_parseable(tmp_path: Path, capsys) -> None:
