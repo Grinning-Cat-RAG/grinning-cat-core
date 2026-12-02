@@ -151,6 +151,11 @@ def mark_obsolete(
         resolved, path, state_path=resolved_state_path, dry_run=not acting
     )
 
+    if resolved.status == "unresolved":
+        raise ObsoleteUsageError(
+            f"{resolved.name}: status is 'unresolved' (canonical/upstream check "
+            "failed); re-run `converge classify` before marking obsolete"
+        )
     if resolved.status != "obsolete-fork":
         raise ObsoleteUsageError(
             f"{resolved.name}: status is {resolved.status!r}; only obsolete-fork "

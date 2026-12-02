@@ -377,6 +377,16 @@ def findings_for_repo(
         findings.extend(_installed_findings(repo, deployment_root))
     findings.extend(_git_findings(repo))
     findings.extend(_metadata_findings(repo, core_version))
+    if repo.status == "unresolved":
+        findings.append(
+            Finding(
+                repo.name,
+                "status_unresolved",
+                "warning",
+                "canonical/upstream existence could not be determined; "
+                "re-run `converge classify`",
+            )
+        )
     return findings
 
 

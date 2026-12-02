@@ -78,6 +78,10 @@ def _cmd_classify(args: argparse.Namespace) -> int:
 
     counts = classify.summary(repos)
     summary = ", ".join(f"{kind}={count}" for kind, count in sorted(counts.items()))
+    statuses = classify.status_summary(repos)
+    status_line = ", ".join(
+        f"{status}={count}" for status, count in sorted(statuses.items())
+    )
 
     if args.write:
         _, created_state = classify.write(repos, manifest_path, state_path)
@@ -85,6 +89,7 @@ def _cmd_classify(args: argparse.Namespace) -> int:
         if created_state:
             print(f"created state overlay {state_path}")
         print(summary)
+        print(f"statuses: {status_line}")
         return 0
 
     # No --write/--check: print the classification without touching anything.
@@ -94,6 +99,7 @@ def _cmd_classify(args: argparse.Namespace) -> int:
             f"id={repo.installed_id or '-':32} managed={str(repo.managed).lower()}"
         )
     print(summary)
+    print(f"statuses: {status_line}")
     return 0
 
 
