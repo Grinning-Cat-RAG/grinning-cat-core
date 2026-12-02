@@ -3,6 +3,13 @@ import os
 # The app refuses to start without a strong CAT_JWT_SECRET: provide one BEFORE importing cat.startup
 # (which creates the app at import time). Must be set here, at the very top of the conftest.
 os.environ.setdefault("CAT_JWT_SECRET", "test_only_jwt_secret_0123456789_abcdefghij")
+# The app also refuses to start without these; mirror the CI test defaults so the
+# suite can be imported locally without a populated .env file.
+os.environ.setdefault("CAT_API_KEY", "test_only_api_key_0123456789")
+os.environ.setdefault("CAT_ADMIN_DEFAULT_PASSWORD", "test_only_admin_password")
+os.environ.setdefault("CAT_REDIS_HOST", "localhost")
+os.environ.setdefault("CAT_CRYPTO_KEY", "test_only_crypto_key")
+os.environ.setdefault("CAT_CRYPTO_SALT", "test_only_crypto_salt")
 # The automatic resume of the ingestions would run on the data of the tests: the tests of the resume call it directly.
 os.environ.setdefault("CAT_INGESTION_RESUME_INTERVAL_SECONDS", "0")
 

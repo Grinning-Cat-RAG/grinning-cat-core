@@ -106,6 +106,17 @@ def _read_toml(path: str) -> dict[str, Any]:
         raise ManifestError(f"invalid TOML in {path}: {exc}") from exc
 
 
+def _require_fields(raw: dict[str, Any], index: int, path: str) -> str:
+    """Enforce the presence of the mandatory keys in one ``[[repos]]`` table."""
+    label = str(raw.get("name", "") or "").strip() or f"[[repos]] entry #{index}"
+    for field_name in REQUIRED_FIELDS:
+        if field_name not in raw:
+            raise ManifestError(
+                f"{label}: missing required field {field_name!r} in {path}"
+            )
+    return label
+
+
 def _repo_from_dict(raw: dict[str, Any], state: dict[str, Any]) -> Repo:
     name = str(raw.get("name", "")).strip()
     state_entry = state.get(name, {}) if name else {}
@@ -150,10 +161,21 @@ def load(path: str, state_path: str | None = None) -> Manifest:
         raise ManifestError(f"'repos' must be an array of tables in {path}")
 
     repos: list[Repo] = []
-    for raw in raw_repos:
+    seen_installed: dict[str, str] = {}
+    for index, raw in enumerate(raw_repos):
         if not isinstance(raw, dict):
             raise ManifestError(f"each [[repos]] entry must be a table in {path}")
-        repos.append(_repo_from_dict(raw, state))
+        label = _require_fields(raw, index, path)
+        repo = _repo_from_dict(raw, state)
+        if repo.installed_id:
+            previous = seen_installed.get(repo.installed_id)
+            if previous is not None:
+                raise ManifestError(
+                    f"{label}: duplicate installed_id {repo.installed_id!r} "
+                    f"(also used by {previous}) in {path}"
+                )
+            seen_installed[repo.installed_id] = label
+        repos.append(repo)
 
     return Manifest(
         path=path,
