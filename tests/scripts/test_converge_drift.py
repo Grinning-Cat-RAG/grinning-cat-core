@@ -242,6 +242,45 @@ def test_installed_content_mismatch_is_error(tmp_path: Path) -> None:
     assert "main.py" in finding.detail
 
 
+def test_runtime_mutated_files_are_ignored_by_drift(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    for name in ("pyproject.toml", "uv.lock", ".requirements_hash"):
+        (repo / name).write_text(f"source-{name}\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add runtime-mutated files")
+    _set_remote_ref(repo, "origin")
+    deploy = tmp_path / "deploy"
+    _install_from_head(repo, deploy / "cat_foo")
+    for name in ("pyproject.toml", "uv.lock", ".requirements_hash"):
+        (deploy / "cat_foo" / name).write_text(
+            f"loader-rewrote-{name}\n", encoding="utf-8"
+        )
+
+    findings = drift.findings_for_repo(_repo(repo), str(deploy))
+    assert findings == []
+
+
+def test_real_source_difference_still_flags_mismatch(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    for name in ("pyproject.toml", "uv.lock", ".requirements_hash"):
+        (repo / name).write_text(f"source-{name}\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add runtime-mutated files")
+    _set_remote_ref(repo, "origin")
+    deploy = tmp_path / "deploy"
+    _install_from_head(repo, deploy / "cat_foo")
+    for name in ("pyproject.toml", "uv.lock", ".requirements_hash"):
+        (deploy / "cat_foo" / name).write_text(
+            f"loader-rewrote-{name}\n", encoding="utf-8"
+        )
+    (deploy / "cat_foo" / "main.py").write_text("tampered\n", encoding="utf-8")
+
+    findings = drift.findings_for_repo(_repo(repo), str(deploy))
+    finding = _by_check(findings, "installed_content_mismatch")
+    assert "main.py" in finding.detail
+    assert "pyproject.toml" not in finding.detail
+
+
 def test_installed_extra_is_info_not_drift(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     _set_remote_ref(repo, "origin")
