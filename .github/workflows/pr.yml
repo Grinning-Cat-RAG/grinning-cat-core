@@ -46,7 +46,7 @@ jobs:
       - name: Build and test
         run: |
           docker compose build --pull --no-cache
-          docker compose run --rm grinning-cat-core uv run python -m pytest --color=yes -W ignore --disable-warnings .
+          docker compose run --rm grinning-cat-core sh -c 'git --version >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq --no-install-recommends git); git --version && uv run python -m pytest --color=yes -W ignore --disable-warnings .'
       - name: Cleanup after tests
         if: always()
         run: |
