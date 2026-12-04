@@ -1,6 +1,6 @@
 import mimetypes
 from typing import Dict
-from fastapi import Body, APIRouter, UploadFile, BackgroundTasks
+from fastapi import Body, APIRouter, UploadFile, BackgroundTasks, HTTPException
 from pydantic import ValidationError
 from slugify import slugify
 
@@ -43,6 +43,8 @@ async def get_cheshirecat_available_plugins(
         query = slugify(query, separator="_")
 
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise HTTPException(status_code=400, detail="system agent has no per-agent plugins")
     return await get_available_plugins(
         info.lizard.plugin_registry,
         ccat.plugin_manager,
@@ -61,6 +63,8 @@ async def toggle_plugin_cheshirecat(
 
     # access cat instance
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise HTTPException(status_code=400, detail="system agent has no per-agent plugins")
 
     # check if plugin exists
     if not ccat.is_plugin_manageable(plugin_id):
@@ -77,6 +81,8 @@ async def get_cheshirecat_plugins_settings(
 ) -> PluginsSettingsResponse:
     """Returns the settings of all the plugins"""
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise HTTPException(status_code=400, detail="system agent has no per-agent plugins")
     reveal = has_write_permission(info.user.permissions, AuthResource.PLUGIN)
     return await get_plugins_settings(ccat.plugin_manager, ccat.agent_key, reveal=reveal)  # type: ignore[union-attr]
 
@@ -90,6 +96,8 @@ async def get_cheshirecat_plugin_settings(
     plugin_id = slugify(plugin_id, separator="_")
 
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise HTTPException(status_code=400, detail="system agent has no per-agent plugins")
     if not ccat.is_plugin_manageable(plugin_id):
         raise CustomNotFoundException("Plugin not found")
 
@@ -108,6 +116,8 @@ async def upsert_cheshirecat_plugin_settings(
 
     # access cat instance
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise HTTPException(status_code=400, detail="system agent has no per-agent plugins")
     if not ccat.is_plugin_manageable(plugin_id):
         raise CustomNotFoundException("Plugin not found")
 
@@ -141,6 +151,8 @@ async def reset_cheshirecat_plugin_settings(
 
     # access cat instance
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise HTTPException(status_code=400, detail="system agent has no per-agent plugins")
     if not ccat.is_plugin_manageable(plugin_id):
         raise CustomNotFoundException("Plugin not found")
 
