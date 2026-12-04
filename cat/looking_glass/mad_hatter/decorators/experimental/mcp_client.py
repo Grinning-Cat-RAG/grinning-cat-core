@@ -1,14 +1,19 @@
+import json
 from abc import ABC, abstractmethod
 from typing import Any, List, Dict
 from langchain_core.documents import Document as LangChainDocument
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from fastmcp import Client
-from mcp.types import Tool
+from fastmcp.client.client import CallToolResult
+from mcp.types import TextContent, Tool
 from slugify import slugify
 
 from cat.log import log
 from cat.looking_glass.mad_hatter.procedures import CatProcedure, CatProcedureType
 from cat.services.memory.models import DocumentRecall
+
+
+DEFAULT_TIMEOUT_SECONDS = 30
 
 
 class CatMcpClient(Client, CatProcedure, ABC):
@@ -17,26 +22,44 @@ class CatMcpClient(Client, CatProcedure, ABC):
     Plugin developers can extend this class to implement their own MCP protocol.
 
     Notes:
-        Subclasses must implement the `init_args` property to define the input arguments for the MCP client
+        Subclasses must implement the `init_args` property to define the input arguments for the MCP client (the
+        arguments of `fastmcp.Client`, e.g. `["http://host:8000/mcp"]` or `{"transport": "path/to/server.py"}`).
+        `name` and `description` may be declared as class attributes: by default, the class name and its docstring.
+
+    The client of the plugin (the instance made by `@mcp_client`) lists the tools of the server at every embedding of
+    the procedures, and keeps the list for its class (i.e. as long as the plugin is loaded): the instances rebuilt at
+    every turn from the procedural memory read it, and connect to the server only to call a tool.
     """
+    _tools: List[Tool] | None = None  # the tools of the server, as last listed (per class)
+
     def __init__(self):
+        # a server that hangs must not hold a conversation turn or the creation of an agent: given up after 30 seconds
+        # (connection and each request), unless the client declares its own `timeout` / `init_timeout`
         init_args = self.init_args
         if isinstance(init_args, list):
-            super().__init__(*init_args)
+            super().__init__(*init_args, timeout=DEFAULT_TIMEOUT_SECONDS, init_timeout=DEFAULT_TIMEOUT_SECONDS)
         else:
-            super().__init__(**init_args)
+            super().__init__(
+                **{"timeout": DEFAULT_TIMEOUT_SECONDS, "init_timeout": DEFAULT_TIMEOUT_SECONDS, **init_args}
+            )
 
-        # Initialize CatProcedure attributes
-        self.name = slugify(self.__class__.__name__.strip(), separator="_")
-        self.description = self.__class__.__doc__ or "No description provided."
+        # Initialize CatProcedure attributes, from the ones declared by the class (set as instance attributes, they do
+        # not change the class)
+        cls = type(self)
+        self.name = slugify((getattr(cls, "name", None) or cls.__name__).strip(), separator="_")
+        self.description = getattr(cls, "description", None) or (cls.__doc__ or "").strip() or "No description provided."
         self.examples = []
 
-        # Caches
-        self._cached_tools: List[Tool] | None = None
         self._expected_tool_name: str | None = None
 
     def __repr__(self) -> str:
-        return f"CatMcpClient(name={self.name}, tools={', '.join([t.name for t in self._cached_tools]) if self._cached_tools else 'Not loaded'})"
+        tools = type(self)._tools
+        return f"CatMcpClient(name={self.name}, tools={', '.join([t.name for t in tools]) if tools else 'Not loaded'})"
+
+    @classmethod
+    def remember_tools(cls, tools: List[Tool] | None):
+        """The tools of the server, for every instance of the class (``None``: not listed yet)."""
+        cls._tools = tools
 
     def source_name(self, mcp_tool: Tool) -> str:
         return f"{self.name}_{mcp_tool.name}"
@@ -56,8 +79,10 @@ class CatMcpClient(Client, CatProcedure, ABC):
         self._expected_tool_name = expected_tool_name
 
     async def to_document_recall(self) -> List[DocumentRecall]:
+        """The triggers of the tools of the server, listed again (an embedding is when the tools are aligned with the
+        server). It raises when the server cannot be reached."""
         result = []
-        for mcp_tool in await self.mcp_tools():
+        for mcp_tool in await self.mcp_tools(refresh=True):
             triggers_map = {
                 "description": [mcp_tool.description or mcp_tool.name],
             }
@@ -92,39 +117,56 @@ class CatMcpClient(Client, CatProcedure, ABC):
         return obj
 
     async def langchainfy(self) -> StructuredTool | None:
-        def create_tool_caller(tool_name: str):
-            """Create a closure that calls the MCP tool."""
-            async def tool_caller(**kwargs):
-                try:
-                    async with this:
-                        return await original_func(tool_name, **kwargs)
-                except Exception as ex:
-                    msg = f"{this.name} - Error calling tool {tool_name}: {ex}"
-                    log.error(msg)
-                    return {"error": msg}
-            return tool_caller
+        mcp_tool = await self._expected_tool()
+        if mcp_tool is None:
+            log.warning(f"{self.name} - Tool '{self.expected_tool_name}' not found in MCP tools.")
+            return None
 
+        tool_source = self.expected_tool_name
         this = self
-        original_func = self.call_tool
 
-        for mcp_tool in await self.mcp_tools():
-            if self.source_name(mcp_tool) == self.expected_tool_name:
-                # Convert the MCP tool to a LangChain StructuredTool
-                return StructuredTool.from_function(
-                    name=self.expected_tool_name,
-                    description=mcp_tool.description or mcp_tool.name or "No description provided.",
-                    coroutine=create_tool_caller(mcp_tool.name),
-                    args_schema=mcp_tool.inputSchema,
-                )
+        async def tool_caller(**kwargs):
+            try:
+                async with this:
+                    result = await this.call_tool(mcp_tool.name, kwargs, raise_on_error=False)
+            except Exception as ex:
+                log.error(f"{this.name} - Error calling tool {mcp_tool.name}: {ex}")
+                raise ToolException(f"The tool `{tool_source}` is not available right now: {ex}") from ex
+            if result.is_error:
+                # the server may have changed the tool (e.g. its arguments): the next turns read it again
+                try:
+                    await this.mcp_tools(refresh=True)
+                except Exception as ex:
+                    log.warning(f"{this.name} - Could not list the tools again: {ex}")
+                raise ToolException(_result_text(result) or f"The tool `{tool_source}` failed.")
+            return _result_text(result)
 
-        log.warning(f"{self.name} - Tool '{self.expected_tool_name}' not found in MCP tools.")
+        # Convert the MCP tool to a LangChain StructuredTool: its errors (of the server, of the connection, of the
+        # arguments, which the server validates) go back to the LLM as error messages
+        return StructuredTool.from_function(
+            name=tool_source,
+            description=mcp_tool.description or mcp_tool.name or "No description provided.",
+            coroutine=tool_caller,
+            args_schema=mcp_tool.inputSchema,
+            handle_tool_error=True,
+        )
+
+    async def _expected_tool(self) -> Tool | None:
+        """The tool the procedural memory refers to, among the known ones; listed again when missing (e.g. another
+        node embedded a newer list of tools)."""
+        for refresh in (False, True):
+            for mcp_tool in await self.mcp_tools(refresh=refresh):
+                if self.source_name(mcp_tool) == self.expected_tool_name:
+                    return mcp_tool
         return None
 
-    async def mcp_tools(self) -> List[Tool]:
-        if self._cached_tools is None:
+    async def mcp_tools(self, refresh: bool = False) -> List[Tool]:
+        """The tools of the server: the known ones, or listed again from the server when ``refresh`` (or never listed)."""
+        cls = type(self)
+        if refresh or cls._tools is None:
             async with self:
-                self._cached_tools = await self.list_tools()
-        return self._cached_tools  # type: ignore[return-value]
+                cls.remember_tools(await self.list_tools())
+        return cls._tools  # type: ignore[return-value]
 
     @property
     def type(self) -> CatProcedureType:
@@ -148,3 +190,12 @@ def mcp_client(cls: type[CatMcpClient]) -> CatMcpClient:
         cls.name = cls.__name__
 
     return cls()
+
+
+def _result_text(result: CallToolResult) -> str:
+    """What the LLM reads of the result of a tool: its text (other contents, e.g. images, named by their type), or its
+    structured content as JSON when it has no content."""
+    parts = [c.text if isinstance(c, TextContent) else f"[{c.type} content]" for c in result.content]
+    if parts:
+        return "\n".join(parts)
+    return json.dumps(result.structured_content) if result.structured_content is not None else ""

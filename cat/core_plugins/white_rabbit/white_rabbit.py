@@ -344,7 +344,7 @@ class WhiteRabbit:
         Returns:
             The job id.
         """
-        schedule = datetime.today() + timedelta(
+        schedule = datetime.now(timezone.utc) + timedelta(  # the scheduler works in UTC
             days=days,
             hours=hours,
             minutes=minutes,
@@ -379,6 +379,7 @@ class WhiteRabbit:
         hours: int | str = 0,
         minutes: int | str = 0,
         seconds: int | str = 0,
+        run_now: bool = False,
         **kwargs,
     ) -> str:
         """
@@ -387,12 +388,15 @@ class WhiteRabbit:
         Args:
             job (function): The function to be called.
             job_id (str): The id assigned to the job.
-            start_date (datetime): Start date. If None the job starts instantaneously.
+            start_date (datetime): Start date, the anchor of the interval: the first run is one interval after it
+                (or after now, if None).
             end_date (datetime): End date. If None the job never ends.
             days (int | str): Days interval.
             hours (int | str): Hours interval.
             minutes (int | str): Minutes interval.
             seconds (int | str): Seconds interval.
+            run_now (bool): Run it now too (then every interval). Scheduled again (e.g. at every startup), it runs
+                again now.
             **kwargs: The arguments to pass to the function.
 
         Returns:
@@ -406,6 +410,9 @@ class WhiteRabbit:
         # Generate id if none
         if job_id is None:
             job_id = f"{job.__name__}-interval-{days}-{hours}-{minutes}-{seconds}"
+
+        # next_run_time: only when given, as APScheduler takes None as "paused"
+        run_now_kwargs = {"next_run_time": datetime.now(timezone.utc)} if run_now else {}
 
         # Schedule the job
         # replace_existing=True makes scheduling idempotent across workers/replicas:
@@ -423,6 +430,7 @@ class WhiteRabbit:
             seconds=seconds,
             kwargs=kwargs,
             replace_existing=True,
+            **run_now_kwargs,
         )
         self.jobs.append(job_id)
 
@@ -526,7 +534,7 @@ class WhiteRabbit:
             The job id.
         """
         # Calculate time
-        schedule = datetime.today() + timedelta(
+        schedule = datetime.now(timezone.utc) + timedelta(  # the scheduler works in UTC
             days=days,
             hours=hours,
             minutes=minutes,

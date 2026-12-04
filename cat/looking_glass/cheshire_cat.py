@@ -190,59 +190,80 @@ class CheshireCat(BotMixin, NonCopyableMixin):
 
         return {k: list(v) for k, v in results.items()}
 
-    async def embed_procedures(self, pt: CatProcedureType | None = None):
+    async def embed_procedures(self, pt: CatProcedureType | None = None, retry_attempt: int = 0):
+        """
+        Embed the triggers of the procedures (tools, MCP clients) of the active plugins, in place of the previous ones.
+        A procedure that cannot list its triggers (e.g. its MCP server is down, or not ready yet at startup) keeps the
+        points embedded before, the others are embedded anyway, and the embedding is tried again later on the White
+        Rabbit (``retry_attempt``: how many times it was tried again already).
+        """
         # Collect all texts up-front so we can embed them in one batch call
         # instead of N individual embed_query calls.
-        documents = [
-            t.document
-            for p in self.plugin_manager.procedures
-            for t in await p.to_document_recall()
-            if pt is None or p.type == pt
-        ]
+        documents = []
+        failed = []
+        for p in self.plugin_manager.procedures:
+            if pt is not None and p.type != pt:
+                continue
+            try:
+                documents += [t.document for t in await p.to_document_recall()]
+            except Exception as e:
+                log.error(f"Agent id: {self._id}. Procedure `{p.name}` could not list its triggers, kept as they were: {e}")
+                failed.append(p.name)
+
         collection_name = str(VectorMemoryType.PROCEDURAL)
-        if not documents:
-            # no procedure left (e.g. its plugin was removed or no longer loads): its old triggers must go too
-            await self.vector_memory_handler.delete_tenant_points(collection_name)
-            return
-
-        # Single batched embed call — much cheaper than N × embed_query, and offloaded
-        # to the ingestion lane so the event loop is not blocked by the (synchronous) embedder.
-        embedder = await self.embedder()
-        vectors = await run_in_ingestion_executor(
-            embedder.embed_documents, [document.page_content for document in documents]
-        )
-
-        # Guard: the embedder must produce vectors whose dimension matches the one used to
-        # (re)create the vector collections (embedder.size from embed_query). A silent factory
-        # fallback to a different embedder (e.g. DumbEmbedder) emits a different dimension and
-        # Qdrant rejects it with an opaque "Vector dimension error" — failing loudly here makes
-        # the real cause obvious instead of surfacing as an unhelpful Qdrant upsert error.
-        expected_dim = await embedding_size(embedder)
-        wrong_dims = {len(v) for v in vectors if len(v) != expected_dim}
-        if wrong_dims:
-            raise ValueError(
-                f"Embedder `{embedder.name}` produced vectors of dimension {sorted(wrong_dims)} "
-                f"but collection `{VectorMemoryType.PROCEDURAL!s}` expects {expected_dim}. "
-                f"This usually means the configured embedder failed to instantiate and the factory "
-                f"silently fell back to a different one. Check the ServiceFactory logs for the real error."
+        points = []
+        if documents:
+            # Single batched embed call — much cheaper than N × embed_query, and offloaded
+            # to the ingestion lane so the event loop is not blocked by the (synchronous) embedder.
+            embedder = await self.embedder()
+            vectors = await run_in_ingestion_executor(
+                embedder.embed_documents, [document.page_content for document in documents]
             )
 
-        points = [
-            PointStruct(
-                id=uuid.uuid4().hex,
-                payload=d.model_dump(),
-                vector=vector,
-            )
-            for d, vector in zip(documents, vectors)
-        ]
+            # Guard: the embedder must produce vectors whose dimension matches the one used to
+            # (re)create the vector collections (embedder.size from embed_query). A silent factory
+            # fallback to a different embedder (e.g. DumbEmbedder) emits a different dimension and
+            # Qdrant rejects it with an opaque "Vector dimension error" — failing loudly here makes
+            # the real cause obvious instead of surfacing as an unhelpful Qdrant upsert error.
+            expected_dim = await embedding_size(embedder)
+            wrong_dims = {len(v) for v in vectors if len(v) != expected_dim}
+            if wrong_dims:
+                raise ValueError(
+                    f"Embedder `{embedder.name}` produced vectors of dimension {sorted(wrong_dims)} "
+                    f"but collection `{VectorMemoryType.PROCEDURAL!s}` expects {expected_dim}. "
+                    f"This usually means the configured embedder failed to instantiate and the factory "
+                    f"silently fell back to a different one. Check the ServiceFactory logs for the real error."
+                )
+
+            points = [
+                PointStruct(
+                    id=uuid.uuid4().hex,
+                    payload=d.model_dump(),
+                    vector=vector,
+                )
+                for d, vector in zip(documents, vectors)
+            ]
 
         log.info(f"Agent id: {self._id}. Embedding procedures in vector memory")
 
-        # first, clear all existing procedural embeddings
-        await self.vector_memory_handler.delete_tenant_points(collection_name)
+        # first, clear the existing procedural embeddings: all of them (also of the procedures gone, e.g. of a plugin
+        # removed or no longer loading), but the ones of the procedures that could not list their triggers
+        if failed:
+            existing, _ = await self.vector_memory_handler.get_all_tenant_points(collection_name, with_vectors=False)
+            stale = [r.id for r in existing if (r.payload or {}).get("metadata", {}).get("source") not in failed]
+            if stale:
+                await self.vector_memory_handler.delete_tenant_points_by_ids(collection_name, stale)
+        else:
+            await self.vector_memory_handler.delete_tenant_points(collection_name)
 
-        await self.vector_memory_handler.add_points_to_tenant(collection_name=collection_name, points=points)
+        if points:
+            await self.vector_memory_handler.add_points_to_tenant(collection_name=collection_name, points=points)
         log.info(f"Agent id: {self._id}. Embedded {len(points)} triggers in {collection_name} vector memory")
+
+        if failed:
+            from cat.core_plugins.white_rabbit.main import schedule_embed_procedures_retry
+
+            schedule_embed_procedures_retry(self._id, failed, retry_attempt)
 
     async def embed_stored_sources(
         self, collection_name: VectorMemoryType, stored_sources: List[StoredSourceWithMetadata]
@@ -336,8 +357,7 @@ class CheshireCat(BotMixin, NonCopyableMixin):
 
         await self.plugin_manager.toggle_plugin(plugin_id)
 
-        # destroy all procedural embeddings and re-embed them
-        await self.vector_memory_handler.delete_tenant_points(str(VectorMemoryType.PROCEDURAL))
+        # embed the procedures again: the ones of a deactivated plugin go, the ones of a server down are kept
         await self.embed_procedures()
 
         await self.plugin_manager.execute_hook("after_plugin_toggling_on_agent", plugin_id, caller=self)

@@ -49,7 +49,7 @@ The original version did not support any MCP client.
 MCP clients can be added via plugins, by using the `@mcp_client` decorator on a `CatMcpClient` subclass.
 
 ```python
-from typing import List, Any
+from typing import Any, Dict, List
 
 from cat import CatMcpClient, mcp_client
 
@@ -62,13 +62,15 @@ class MyMcpClient(CatMcpClient):
     @property
     def init_args(self) -> List | Dict[str, Any]:
         """
-        Define the input arguments to be passed to the constructor of the MCP client
+        Define the input arguments to be passed to the constructor of the MCP client (`fastmcp.Client`)
 
         Returns:
             List of arguments, or a dictionary identifying each name of the arguments with the corresponding value
         """
-        pass
+        return ["http://localhost:8000/mcp"]
 ```
+
+The tools of the server reach the LLM as `<name>_<tool>`.
 
 ## Security
 The original project is developed as a framework that could be used for a personal use as well as for single-tenant production.

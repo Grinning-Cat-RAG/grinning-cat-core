@@ -423,33 +423,28 @@ def pizza_order(
     </summary>
 
 ```python
-from cat import hook, log, mcp_client, plugin, CatMcpClient
+from cat import mcp_client, CatMcpClient
 
 
-# 1. Define your MCP client
 @mcp_client
 class WeatherMcpClient(CatMcpClient):
     """MCP client for weather information"""
-    
+    name = "weather"  # optional: the tools reach the LLM as `weather_<tool>` (default: the class name)
+    description = "Weather forecasts"  # optional (default: the docstring)
+
     @property
     def init_args(self):
-        # Return the connection parameters for your MCP server
-        return {
-            "server_url": "http://localhost:3000",
-            # or for stdio: ["python", "path/to/mcp_server.py"]
-        }
-
-# 2. (Optional) Settings for your plugin
-@plugin
-def settings_schema():
-  return {
-    "mcp_server_url": {
-      "title": "MCP Server URL",
-      "type": "string",
-      "default": "http://localhost:3000"
-    }
-  }
+        # The arguments of `fastmcp.Client`: the URL of the server (Streamable HTTP or SSE), or, for stdio, the path of
+        # the server script, e.g. ["path/to/mcp_server.py"]
+        return ["http://localhost:8000/mcp"]
 ```
+
+The tools of the server are listed when the procedures are embedded (at startup, when the plugin is toggled, and
+periodically by the White Rabbit), and called with the arguments chosen by the LLM; the text of their result, or their
+error, goes back to the LLM. When the server does not answer while the procedures are embedded, its tools embedded
+before are kept, and the embedding is tried again later (after 1 minute, then 2, 4, ... up to every hour) until it
+answers. A server that does not answer within 30 seconds (to connect, or to a request) is given up: declare `timeout`
+and `init_timeout` in `init_args` (as a dictionary) for slower ones.
 </details>
 
 > [!IMPORTANT]

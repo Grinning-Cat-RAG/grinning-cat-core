@@ -91,3 +91,17 @@ argument, and a pydantic model as a model instance (no longer as a dict). An inv
 to the LLM as an error message, and the tool does not run; so is a `ToolException` raised by the tool (before, it
 stopped the tools of the turn). Arguments without annotation accept any value, but a required one must be present. The plugin details returned by `GET /plugins/` no longer include
 `local_info.forms`.
+
+### MCP clients
+- The `name` and `description` declared by a `CatMcpClient` subclass are used (before, the class name and its
+  docstring always): its tools reach the LLM as `<name>_<tool>`, so their names change for a client declaring a `name`.
+  They are embedded again at the startup.
+- The result of an MCP tool reaches the LLM as its text (or its structured content as JSON), its errors as error
+  messages.
+- A procedure that cannot list its triggers while the procedures are embedded (e.g. an MCP server down) no longer stops
+  the embedding of the others: its previous triggers are kept, and the embedding is tried again on the White Rabbit
+  (job `retry_embed_procedures:<agent id>`).
+- An MCP server is given up after 30 seconds (to connect, or to a request), unless the client declares `timeout` and
+  `init_timeout` in its `init_args`.
+- The periodic re-embedding of the procedures (White Rabbit, `embed_procedures_every_n_days`) runs at every startup too
+  (before, each restart pushed it a whole interval further).

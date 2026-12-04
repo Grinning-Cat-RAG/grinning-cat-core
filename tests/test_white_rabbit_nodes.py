@@ -338,3 +338,47 @@ async def test_a_scheduler_that_cannot_start_leaves_a_stopped_node(monkeypatch):
 
     assert node._is_running is False
     node.shutdown()  # nothing to stop
+
+
+async def test_the_re_embedding_runs_at_every_startup_then_every_n_days(monkeypatch):
+    """A restart must not push the re-embedding a whole interval further: it runs at the startup (the procedures are
+    aligned after a deploy), then every n days."""
+    from types import SimpleNamespace
+
+    from cat.core_plugins.white_rabbit import main
+
+    clear_store()
+
+    async def load_settings():
+        return {"embed_procedures_every_n_days": 7}
+
+    plugin = SimpleNamespace(load_settings=load_settings)
+    lizard = SimpleNamespace(plugin_manager=SimpleNamespace(get_plugin=lambda: plugin), white_rabbit=None)
+    monkeypatch.setattr(main, "WhiteRabbit", a_node)
+    try:
+        await main.after_lizard_bootstrap.function(lizard)
+
+        job = lizard.white_rabbit.scheduler.get_job(main.scheduled_job_id)
+        assert (job.next_run_time - datetime.now(timezone.utc)).total_seconds() < 60
+        assert job.trigger.interval.days == 7
+    finally:
+        lizard.white_rabbit.shutdown()
+        clear_store()
+
+
+async def test_a_one_shot_job_runs_after_its_delay_whatever_the_local_timezone(monkeypatch):
+    """The scheduler works in UTC: a delay counted from the local time (a server not in UTC) would move the job."""
+    clear_store()
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    node = a_node()
+    try:
+        node.schedule_job(periodic_work, job_id="in-a-minute", minutes=1)
+
+        delay = (node.scheduler.get_job("in-a-minute").next_run_time - datetime.now(timezone.utc)).total_seconds()
+        assert 50 < delay < 70
+    finally:
+        node.shutdown()
+        monkeypatch.delenv("TZ")
+        time.tzset()
+        clear_store()
