@@ -55,3 +55,4 @@ compose*.yml*
 **/.pod_id
 **/.welcome
 .hypothesis/
+.coverage

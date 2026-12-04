@@ -47,9 +47,8 @@ def get_supported_env_variables():
 
 
 def get_env(name):
-    """Utility to get an environment variable value. To be used only for supported Cat envs.
+    """Utility to get an environment variable value: any variable (e.g. of a plugin), None when not set.
     - covers default supported variables and their default value
-    - automagically handles legacy env variables missing the prefix "CAT_"
     """
     cat_default_env_variables = get_supported_env_variables()
 

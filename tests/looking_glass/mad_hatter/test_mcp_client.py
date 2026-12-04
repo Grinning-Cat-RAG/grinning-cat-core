@@ -3,14 +3,20 @@ rebuilt from the procedural memory, converted to langchain tools, called with th
 memory) MCP server answers; an unreachable one is a URL where nothing listens."""
 import asyncio
 import json
+import os
+import sys
 
 import pytest
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 from fastmcp import Client
 from mcp.types import ImageContent, TextContent, Tool
 
 from cat import CatMcpClient, mcp_client
 from cat.looking_glass.mad_hatter.procedures import CatProcedure
 
+from fastmcp.client.transports import PythonStdioTransport
+
+from tests.mocks import mcp_server
 from tests.mocks.mcp_server import server
 
 @mcp_client
@@ -51,6 +57,16 @@ class Impatient(CatMcpClient):
     @property
     def init_args(self):
         return {"transport": server, "timeout": 0.5}
+
+
+@mcp_client
+class StdioClient(CatMcpClient):
+    """A server run as a process (stdio)."""
+    name = "stdio"
+
+    @property
+    def init_args(self):
+        return [PythonStdioTransport(mcp_server.__file__, python_cmd=sys.executable)]
 
 
 @pytest.fixture
@@ -225,7 +241,7 @@ async def test_an_error_of_a_tool_lists_the_tools_again(list_calls):
 def test_what_the_llm_reads_of_any_result(content, structured, expected):
     from fastmcp.client.client import CallToolResult
 
-    from cat.looking_glass.mad_hatter.decorators.experimental.mcp_client import _result_text
+    from cat.looking_glass.mad_hatter.decorators.mcp_client import _result_text
 
     result = CallToolResult(content=content, structured_content=structured, meta=None, data=None, is_error=False)
     assert _result_text(result) == expected
@@ -247,4 +263,121 @@ async def test_a_failed_listing_after_an_error_still_returns_the_error(monkeypat
 async def test_the_client_shows_its_tools():
     assert repr(Calc) == "CatMcpClient(name=calc, tools=Not loaded)"
     await Calc.to_document_recall()
-    assert repr(Calc) == "CatMcpClient(name=calc, tools=add, forecast, broken, slow)"
+    assert repr(Calc) == "CatMcpClient(name=calc, tools=add, forecast, broken, slow, pid, wait)"
+
+
+async def test_the_calls_go_through_the_client_of_the_plugin(monkeypatch):
+    used = []
+    real = Client.call_tool
+
+    async def recording(self, *args, **kwargs):
+        used.append(self)
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Client, "call_tool", recording)
+    lc = await _turn_tool(Calc, "add")
+
+    await _call(lc, {"a": 1, "b": 1})
+
+    assert used == [Calc]
+
+
+async def test_a_stdio_server_is_started_once_for_all_the_turns_and_stopped_with_its_client():
+    try:
+        pids = set()
+        for _ in range(3):  # three turns
+            msg = await _call(await _turn_tool(StdioClient, "pid"), {})
+            pids.add(int(msg.content))
+        assert len(pids) == 1
+        (server_pid,) = pids
+        os.kill(server_pid, 0)  # still running between the turns
+
+        await StdioClient.close()  # the plugin is unloaded
+        await asyncio.sleep(0.5)
+
+        with pytest.raises(ProcessLookupError):
+            os.kill(server_pid, 0)
+    finally:
+        await StdioClient.close()
+
+
+# --- the client of the plugin over its whole life: turns together, its stdio server dying, the plugin unloaded ------
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def _wait_gone(pid: int):
+    for _ in range(50):
+        if not _alive(pid):
+            return
+        await asyncio.sleep(0.1)
+
+
+STDIO_OPERATIONS = st.one_of(
+    st.tuples(st.just("turns"), st.lists(st.sampled_from([0.0, 0.3]), min_size=1, max_size=4)),  # turns together
+    st.tuples(st.just("crash"), st.none()),  # the server process dies (crash, killed for memory)
+    st.tuples(st.just("unload"), st.none()),  # the plugin is deactivated or upgraded: its client is closed
+)
+
+
+@settings(max_examples=8, deadline=None, suppress_health_check=list(HealthCheck))
+@example(operations=[("turns", [0.0]), ("crash", None), ("turns", [0.0]), ("turns", [0.0, 0.3])])
+@example(operations=[("turns", [0.3, 0.3, 0.0]), ("unload", None), ("turns", [0.0])])
+@example(operations=[("crash", None), ("unload", None), ("turns", [0.0])])
+@example(operations=[("turns", [0.0]), ("crash", None), ("unload", None)])  # the plugin unloaded after its server died
+@given(operations=st.lists(STDIO_OPERATIONS, max_size=6))
+def test_one_stdio_server_for_every_turn_restarted_when_it_dies_and_stopped_with_the_plugin(operations):
+    asyncio.run(_one_stdio_server_for_every_turn(operations))
+
+
+async def _one_stdio_server_for_every_turn(operations):
+    cls = type(StdioClient)
+    client = cls()  # a load of the plugin: its client, as `@mcp_client` makes it
+    cls._plugin_client = client
+    cls.remember_tools(None)
+    server_pid = None  # the process of the server, as the model knows it
+    crashed = unloaded = False
+    started = set()
+    try:
+        await client.to_document_recall()  # the embedding of the procedures lists the tools
+        for kind, arg in operations:
+            if kind == "turns":
+                tools = [await cls.reconstruct_from_params({"tool_source": "stdio_wait"}).langchainfy() for _ in arg]
+                answers = await asyncio.gather(*[_call(lc, {"seconds": s}) for lc, s in zip(tools, arg)])
+                pids = {int(a.content) for a in answers if a.status == "success"}
+                started |= pids
+                if unloaded:
+                    assert all(a.status == "error" and "not available" in a.content for a in answers)
+                elif crashed:
+                    # only the turns that find the server dead get an error: the next ones get a new process
+                    assert crashed == "found" and all(a.status == "success" for a in answers) or crashed is True
+                    crashed = False if all(a.status == "success" for a in answers) else "found"
+                else:
+                    assert all(a.status == "success" for a in answers)
+                if pids:
+                    assert len(pids) == 1  # the turns together share one process
+                    (server_pid,) = pids
+            elif kind == "crash" and server_pid is not None and not unloaded:
+                os.kill(server_pid, 9)
+                await _wait_gone(server_pid)
+                crashed = True
+                server_pid = None  # until a turn starts it again
+            elif kind == "unload":
+                await client.close()
+                unloaded = True
+            # never more than one process of the server alive, and none once the plugin is unloaded
+            alive = {pid for pid in started if _alive(pid)}
+            assert len(alive) <= 1
+            if unloaded:
+                for pid in alive:
+                    await _wait_gone(pid)
+                assert not {pid for pid in started if _alive(pid)}
+    finally:
+        await client.close()
+        cls._plugin_client = StdioClient
+        cls.remember_tools(None)

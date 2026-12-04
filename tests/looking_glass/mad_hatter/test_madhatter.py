@@ -200,3 +200,24 @@ async def test_non_system_core_plugins_are_not_system(lizard):
     assert toggleable
     for plugin_id in toggleable:
         assert not plugin_manager.is_system_plugin(plugin_id)
+
+
+async def test_upgrading_a_plugin_closes_the_mcp_clients_of_the_previous_version(lizard, monkeypatch):
+    """An upgrade loads a new ``Plugin`` in place of the old one: the old clients (connections, stdio processes) go."""
+    from cat.looking_glass.mad_hatter.decorators.mcp_client import CatMcpClient
+
+    closed = []
+
+    async def close(self):
+        closed.append(self)
+
+    monkeypatch.setattr(CatMcpClient, "close", close)
+    plugin_manager = lizard.plugin_manager
+
+    await lizard.install_plugin(create_mock_plugin_zip(flat=True))
+    old = plugin_manager.plugins["mock_plugin"].mcp_clients[0]
+    await lizard.install_plugin(create_mock_plugin_zip(flat=True))  # the same plugin, installed again (an upgrade)
+    new = plugin_manager.plugins["mock_plugin"].mcp_clients[0]
+
+    assert new is not old
+    assert closed == [old]

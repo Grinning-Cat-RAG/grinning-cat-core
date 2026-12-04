@@ -1,5 +1,6 @@
 import json
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from typing import Any, List, Dict
 from langchain_core.documents import Document as LangChainDocument
 from langchain_core.tools import StructuredTool, ToolException
@@ -26,11 +27,15 @@ class CatMcpClient(Client, CatProcedure, ABC):
         arguments of `fastmcp.Client`, e.g. `["http://host:8000/mcp"]` or `{"transport": "path/to/server.py"}`).
         `name` and `description` may be declared as class attributes: by default, the class name and its docstring.
 
-    The client of the plugin (the instance made by `@mcp_client`) lists the tools of the server at every embedding of
-    the procedures, and keeps the list for its class (i.e. as long as the plugin is loaded): the instances rebuilt at
-    every turn from the procedural memory read it, and connect to the server only to call a tool.
+    The client of the plugin (the instance made by `@mcp_client`, one per load of the plugin) is the only one that
+    connects to the server: it lists the tools at every embedding of the procedures, keeping the list for its class,
+    and calls them (concurrent turns share its session, and a stdio server stays one process). The instances rebuilt
+    at every turn from the procedural memory only say which tool they are. When it cannot connect (e.g. its stdio
+    server died) it drops its transport, so that the next call starts the server again. The plugin closes it when it
+    is unloaded or upgraded: closed, it never connects again (a turn still in flight gets "not available").
     """
     _tools: List[Tool] | None = None  # the tools of the server, as last listed (per class)
+    _plugin_client: "CatMcpClient | None" = None  # the client of the plugin (per class)
 
     def __init__(self):
         # a server that hangs must not hold a conversation turn or the creation of an agent: given up after 30 seconds
@@ -51,10 +56,38 @@ class CatMcpClient(Client, CatProcedure, ABC):
         self.examples = []
 
         self._expected_tool_name: str | None = None
+        self._closed = False
 
     def __repr__(self) -> str:
         tools = type(self)._tools
         return f"CatMcpClient(name={self.name}, tools={', '.join([t.name for t in tools]) if tools else 'Not loaded'})"
+
+    @asynccontextmanager
+    async def _session(self):
+        """A session with the server, through the client of the plugin (shared by the turns in flight)."""
+        client = type(self)._plugin_client or self
+        if client._closed:
+            raise ToolException(f"The tools of `{self.name}` are not available: its plugin was unloaded.")
+        try:
+            await client.__aenter__()
+        except Exception:
+            # e.g. the process of a stdio server died: its transport still holds it, and every connection would fail
+            await client.transport.close()
+            raise
+        try:
+            yield client
+        finally:
+            await client.__aexit__(None, None, None)
+
+    async def close(self):
+        """Close the connection, and stop the process of a stdio server: for good (the plugin is unloaded)."""
+        self._closed = True
+        try:
+            await super().close()
+        except Exception as ex:
+            # the session of a server that died fails on its way out: what matters is the transport, closed below
+            log.debug(f"{self.name} - The session ended with an error: {ex}")
+        await self.transport.close()
 
     @classmethod
     def remember_tools(cls, tools: List[Tool] | None):
@@ -127,8 +160,8 @@ class CatMcpClient(Client, CatProcedure, ABC):
 
         async def tool_caller(**kwargs):
             try:
-                async with this:
-                    result = await this.call_tool(mcp_tool.name, kwargs, raise_on_error=False)
+                async with this._session() as client:
+                    result = await client.call_tool(mcp_tool.name, kwargs, raise_on_error=False)
             except Exception as ex:
                 log.error(f"{this.name} - Error calling tool {mcp_tool.name}: {ex}")
                 raise ToolException(f"The tool `{tool_source}` is not available right now: {ex}") from ex
@@ -164,8 +197,8 @@ class CatMcpClient(Client, CatProcedure, ABC):
         """The tools of the server: the known ones, or listed again from the server when ``refresh`` (or never listed)."""
         cls = type(self)
         if refresh or cls._tools is None:
-            async with self:
-                cls.remember_tools(await self.list_tools())
+            async with self._session() as client:
+                cls.remember_tools(await client.list_tools())
         return cls._tools  # type: ignore[return-value]
 
     @property
@@ -189,7 +222,8 @@ def mcp_client(cls: type[CatMcpClient]) -> CatMcpClient:
     if not hasattr(cls, "name") or cls.name is None:
         cls.name = cls.__name__
 
-    return cls()
+    cls._plugin_client = cls()
+    return cls._plugin_client
 
 
 def _result_text(result: CallToolResult) -> str:

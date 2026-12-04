@@ -25,9 +25,9 @@ from pydantic import BaseModel, ValidationError
 from cat.db.cruds import plugins as crud_plugins
 from cat.db.database import DEFAULT_SYSTEM_KEY
 from cat.log import log
-from cat.looking_glass.mad_hatter.decorators.experimental.mcp_client import CatMcpClient
 from cat.looking_glass.mad_hatter.decorators.endpoint import CatEndpoint
 from cat.looking_glass.mad_hatter.decorators.hook import CatHook
+from cat.looking_glass.mad_hatter.decorators.mcp_client import CatMcpClient
 from cat.looking_glass.mad_hatter.decorators.plugin_decorator import CatPluginDecorator
 from cat.looking_glass.mad_hatter.decorators.tool import CatTool
 from cat.looking_glass.mad_hatter.procedures import CatProcedure
@@ -148,6 +148,7 @@ class Plugin:
             log.debug(f"Remove module {py_filename}")
             sys.modules.pop(py_filename)
 
+        await self.close_mcp_clients()
         self._unload_decorated_functions()
         self._active = False
         await self.deactivate_settings(agent_id)
@@ -801,6 +802,14 @@ class Plugin:
         self._endpoints = list(map(self._clean_endpoint, endpoints))
 
         self._plugin_overrides = {override.name: override for _, override in plugin_overrides}
+
+    async def close_mcp_clients(self):
+        """Close the MCP clients of the plugin: their connections, and the processes of their stdio servers."""
+        for client in self.mcp_clients:
+            try:
+                await client.close()
+            except Exception as e:
+                log.warning(f"Plugin {self._id}: could not close the MCP client {client.name}: {e}")
 
     def _unload_decorated_functions(self):
         self._hooks = []

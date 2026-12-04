@@ -4,8 +4,8 @@ from inspect import isfunction
 from pathlib import Path
 
 from cat.db.database import DEFAULT_SYSTEM_KEY
-from cat.looking_glass.mad_hatter.decorators.experimental.mcp_client import CatMcpClient
 from cat.looking_glass.mad_hatter.decorators.hook import CatHook
+from cat.looking_glass.mad_hatter.decorators.mcp_client import CatMcpClient
 from cat.looking_glass.mad_hatter.decorators.tool import CatTool
 from cat.looking_glass.mad_hatter.plugin import Plugin, PluginManifest
 
@@ -173,3 +173,32 @@ async def test_save_settings(plugin):
 
     settings = await plugin.load_settings(DEFAULT_SYSTEM_KEY)
     assert settings["a"] == fake_settings["a"]
+
+
+async def test_the_mcp_clients_are_closed_when_the_plugin_is_unloaded(plugin, monkeypatch):
+    """An MCP client may hold a connection, or the process of a stdio server: it goes with the plugin modules."""
+    closed = []
+
+    async def close(self):
+        closed.append(self)
+
+    monkeypatch.setattr(CatMcpClient, "close", close)
+
+    await plugin.activate(DEFAULT_SYSTEM_KEY)
+    client = plugin.mcp_clients[0]
+    await plugin.deactivate(DEFAULT_SYSTEM_KEY)
+
+    assert closed == [client]
+
+
+async def test_a_client_failing_to_close_does_not_stop_the_deactivation(plugin, monkeypatch):
+    async def close(self):
+        raise RuntimeError("the server is gone")
+
+    monkeypatch.setattr(CatMcpClient, "close", close)
+    await plugin.activate(DEFAULT_SYSTEM_KEY)
+
+    await plugin.deactivate(DEFAULT_SYSTEM_KEY)
+
+    assert plugin.mcp_clients == []
+    assert not plugin.active

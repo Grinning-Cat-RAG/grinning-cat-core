@@ -103,5 +103,9 @@ stopped the tools of the turn). Arguments without annotation accept any value, b
   (job `retry_embed_procedures:<agent id>`).
 - An MCP server is given up after 30 seconds (to connect, or to a request), unless the client declares `timeout` and
   `init_timeout` in its `init_args`.
+- One client per plugin talks to the MCP server, for every agent and every turn (before, a new client per turn: a stdio
+  server was started at every tool call). `init_args` is read when the plugin is loaded, not at every turn: what
+  changes per installation (e.g. a token) comes from the environment. A stdio server that dies is started again at the
+  next call. The client is closed when the plugin is deactivated or upgraded (its stdio server stops).
 - The periodic re-embedding of the procedures (White Rabbit, `embed_procedures_every_n_days`) runs at every startup too
   (before, each restart pushed it a whole interval further).

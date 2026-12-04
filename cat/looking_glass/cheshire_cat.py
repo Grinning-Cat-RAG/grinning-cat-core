@@ -16,7 +16,6 @@ from cat.db.cruds import (
 )
 from cat.log import log
 from cat.looking_glass.mad_hatter.mad_hatter import MadHatter
-from cat.looking_glass.mad_hatter.procedures import CatProcedureType
 from cat.looking_glass.models import StoredSourceWithMetadata
 from cat.looking_glass.stray_cat import StrayCat
 from cat.mixins import BotMixin, NonCopyableMixin
@@ -190,7 +189,7 @@ class CheshireCat(BotMixin, NonCopyableMixin):
 
         return {k: list(v) for k, v in results.items()}
 
-    async def embed_procedures(self, pt: CatProcedureType | None = None, retry_attempt: int = 0):
+    async def embed_procedures(self, retry_attempt: int = 0):
         """
         Embed the triggers of the procedures (tools, MCP clients) of the active plugins, in place of the previous ones.
         A procedure that cannot list its triggers (e.g. its MCP server is down, or not ready yet at startup) keeps the
@@ -202,8 +201,6 @@ class CheshireCat(BotMixin, NonCopyableMixin):
         documents = []
         failed = []
         for p in self.plugin_manager.procedures:
-            if pt is not None and p.type != pt:
-                continue
             try:
                 documents += [t.document for t in await p.to_document_recall()]
             except Exception as e:

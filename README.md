@@ -423,7 +423,7 @@ def pizza_order(
     </summary>
 
 ```python
-from cat import mcp_client, CatMcpClient
+from cat import get_env, mcp_client, CatMcpClient
 
 
 @mcp_client
@@ -435,8 +435,9 @@ class WeatherMcpClient(CatMcpClient):
     @property
     def init_args(self):
         # The arguments of `fastmcp.Client`: the URL of the server (Streamable HTTP or SSE), or, for stdio, the path of
-        # the server script, e.g. ["path/to/mcp_server.py"]
-        return ["http://localhost:8000/mcp"]
+        # the server script, e.g. ["path/to/mcp_server.py"]. What changes per installation (e.g. a token) comes from
+        # the environment: the client is one per plugin, the same for every agent.
+        return {"transport": "https://weather.example.com/mcp", "auth": get_env("WEATHER_MCP_TOKEN")}
 ```
 
 The tools of the server are listed when the procedures are embedded (at startup, when the plugin is toggled, and

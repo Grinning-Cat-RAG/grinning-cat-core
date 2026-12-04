@@ -459,6 +459,10 @@ class MadHatter:
         if not plugin:
             return False
 
+        if self.agent_key == DEFAULT_SYSTEM_KEY and (previous := self.plugins.get(plugin_id)) is not None:
+            # loaded again (e.g. an upgrade): the MCP clients of the previous load hold connections and stdio processes
+            await previous.close_mcp_clients()
+
         self.plugins[plugin_id] = plugin
         try:
             if self.agent_key == DEFAULT_SYSTEM_KEY:

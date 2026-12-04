@@ -399,3 +399,10 @@ def test_the_retries_go_on_the_white_rabbit_of_the_lizard(monkeypatch):
     white_rabbit_main.schedule_embed_procedures_retry("agent", ["weather_mcp"], 0)
 
     assert white_rabbit_main.retry_job_id("agent") in rabbit.jobs
+
+
+def test_the_procedures_are_always_embedded_all_together():
+    """Embedding only one type of procedure cleared the triggers of the others: no caller asks for it."""
+    import inspect
+
+    assert list(inspect.signature(CheshireCat.embed_procedures).parameters) == ["self", "retry_attempt"]

@@ -1096,9 +1096,9 @@ async def test_a_failed_transfer_leaves_every_source_to_be_embedded_again_by_the
     procedures = []
     real_procedures = CheshireCat.embed_procedures
 
-    async def embed_procedures(self, pt=None):
+    async def embed_procedures(self, **kwargs):
         procedures.append(self.agent_key)
-        return await real_procedures(self, pt)
+        return await real_procedures(self, **kwargs)
 
     monkeypatch.setattr(CheshireCat, "embed_procedures", embed_procedures)
 
@@ -1155,7 +1155,7 @@ async def test_a_transfer_stopped_with_the_pod_is_taken_over_by_the_resume(lizar
 async def test_a_dead_transfer_of_an_agent_without_sources_is_closed_by_the_resume(lizard, cheshire_cat, monkeypatch):
     procedures = []
 
-    async def embed_procedures(self, pt=None):
+    async def embed_procedures(self, **kwargs):
         procedures.append(self.agent_key)
 
     monkeypatch.setattr(CheshireCat, "embed_procedures", embed_procedures)
@@ -1237,12 +1237,12 @@ async def test_procedures_that_cannot_be_embedded_keep_the_transfer_for_the_resu
     procedures = {"fail": 2, "done": 0}
     real_procedures = CheshireCat.embed_procedures
 
-    async def embed_procedures(self, pt=None):
+    async def embed_procedures(self, **kwargs):
         if procedures["fail"]:
             procedures["fail"] -= 1
             raise ConnectionError("new vector db down")
         procedures["done"] += 1
-        return await real_procedures(self, pt)
+        return await real_procedures(self, **kwargs)
 
     monkeypatch.setattr(CheshireCat, "embed_procedures", embed_procedures)
 
@@ -1395,15 +1395,15 @@ async def test_the_procedures_are_embedded_again_not_copied(cheshire_cat, monkey
     calls = []
     real = CheshireCat.embed_procedures
 
-    async def embed_procedures(self, pt=None):
-        calls.append(pt)
-        return await real(self, pt)
+    async def embed_procedures(self, **kwargs):
+        calls.append(kwargs)
+        return await real(self, **kwargs)
 
     monkeypatch.setattr(CheshireCat, "embed_procedures", embed_procedures)
 
     await cheshire_cat.transfer_vector_points_from(previous)
 
-    assert calls == [None]
+    assert calls == [{}]
     points, _ = await handler.get_all_tenant_points(procedural, with_vectors=False)
     assert not old_ids & {str(p.id) for p in points}
 
