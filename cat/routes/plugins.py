@@ -45,7 +45,7 @@ async def get_cheshirecat_available_plugins(
 
     ccat = info.cheshire_cat
     if ccat is None:
-        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+        raise CustomValidationException("The system agent has no per-agent plugins")
 
     return await get_available_plugins(
         info.lizard.plugin_registry,
@@ -66,7 +66,7 @@ async def toggle_plugin_cheshirecat(
     # access cat instance
     ccat = info.cheshire_cat
     if ccat is None:
-        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+        raise CustomValidationException("The system agent has no per-agent plugins")
 
     # check if plugin exists
     if not ccat.is_plugin_manageable(plugin_id):
@@ -84,7 +84,7 @@ async def get_cheshirecat_plugins_settings(
     """Returns the settings of all the plugins"""
     ccat = info.cheshire_cat
     if ccat is None:
-        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+        raise CustomValidationException("The system agent has no per-agent plugins")
 
     reveal = has_write_permission(info.user.permissions, AuthResource.PLUGIN)
     return await get_plugins_settings(ccat.plugin_manager, ccat.agent_key, reveal=reveal)  # type: ignore[union-attr]
@@ -100,7 +100,7 @@ async def get_cheshirecat_plugin_settings(
 
     ccat = info.cheshire_cat
     if ccat is None:
-        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+        raise CustomValidationException("The system agent has no per-agent plugins")
 
     if not ccat.is_plugin_manageable(plugin_id):
         raise CustomNotFoundException("Plugin not found")
@@ -123,7 +123,7 @@ async def upsert_cheshirecat_plugin_settings(
     # access cat instance
     ccat = info.cheshire_cat
     if ccat is None:
-        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+        raise CustomValidationException("The system agent has no per-agent plugins")
 
     if not ccat.is_plugin_manageable(plugin_id):
         raise CustomNotFoundException("Plugin not found")
@@ -156,7 +156,7 @@ async def reset_cheshirecat_plugin_settings(
     # access cat instance
     ccat = info.cheshire_cat
     if ccat is None:
-        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+        raise CustomValidationException("The system agent has no per-agent plugins")
 
     # Get the factory settings of the plugin
     factory_settings = await crud_plugins.get_setting(info.lizard.agent_key, plugin_id)   # type: ignore[arg-type]

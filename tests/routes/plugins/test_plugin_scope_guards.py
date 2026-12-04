@@ -7,6 +7,8 @@ answer 404 when the plugin is installed but not active for the requested scope,
 instead of crashing with a KeyError.
 """
 
+import pytest
+
 from cat.db.database import DEFAULT_SYSTEM_KEY
 
 from tests.utils import just_installed_plugin
@@ -21,21 +23,22 @@ def _target_system_agent(monkeypatch):
     )
 
 
-async def test_system_agent_per_agent_routes_answer_400(monkeypatch, secure_client, secure_client_headers):
+@pytest.mark.parametrize("method, path", [
+    ("get", "/plugins/"),
+    ("put", "/plugins/toggle/mock_plugin"),
+    ("get", "/plugins/settings"),
+    ("get", "/plugins/settings/mock_plugin"),
+    ("put", "/plugins/settings/mock_plugin"),
+    ("post", "/plugins/settings/mock_plugin"),
+])
+async def test_system_agent_per_agent_routes_answer_400(monkeypatch, secure_client, secure_client_headers, method, path):
     _target_system_agent(monkeypatch)
 
-    response = await secure_client.get("/plugins/", headers=secure_client_headers)
-    assert response.status_code == 400
-    assert "system agent" in response.json()["detail"]
+    kwargs = {"json": {}} if (method, path) == ("put", "/plugins/settings/mock_plugin") else {}
+    response = await getattr(secure_client, method)(path, headers=secure_client_headers, **kwargs)
 
-    response = await secure_client.get("/plugins/settings", headers=secure_client_headers)
     assert response.status_code == 400
-
-    response = await secure_client.put("/plugins/toggle/mock_plugin", headers=secure_client_headers)
-    assert response.status_code == 400
-
-    response = await secure_client.post("/plugins/settings/mock_plugin", headers=secure_client_headers)
-    assert response.status_code == 400
+    assert response.json()["detail"] == "The system agent has no per-agent plugins"
 
 
 async def test_get_settings_of_inactive_plugin_answers_404(secure_client, secure_client_headers, cheshire_cat):
