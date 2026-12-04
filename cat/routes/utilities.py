@@ -1,8 +1,8 @@
 import os
 import shutil
-from typing import List, Dict
+from typing import Any, List, Dict
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from cat.auth.connection import AuthorizedInfo
 from cat.auth.permissions import AuthPermission, AuthResource, check_permissions
@@ -17,8 +17,16 @@ import cat.utils as utils
 router = APIRouter(tags=["Utilities"], prefix="/utils")
 
 
+class AgentMetadata(BaseModel):
+    """Known agent metadata keys; extra keys are always allowed."""
+    description: str | None = None
+    domain: str | None = None
+    public: bool | None = None
+    model_config = ConfigDict(extra="allow")
+
+
 class AgentUpdateRequest(BaseModel):
-    metadata: Dict | None = Field(default={})
+    metadata: AgentMetadata | None = Field(default={})
 
 
 class AgentCloneRequest(BaseModel):
@@ -31,7 +39,25 @@ class AgentCreateRequest(AgentCloneRequest, AgentUpdateRequest):
 
 class AgentResponse(BaseModel):
     agent_id: str
-    metadata: Dict
+    metadata: AgentMetadata
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def skip_stored_values_outside_the_schema(cls, v):
+        """Tolerate metadata stored before the schema typed its known keys: a read must not fail on them.
+
+        A known key whose stored value has another type is left out of the response (and logged); the stored metadata
+        is untouched and the other keys are returned as stored.
+        """
+        if not isinstance(v, dict):
+            return v
+        try:
+            AgentMetadata.model_validate(v)
+            return v
+        except ValidationError as e:
+            invalid = {error["loc"][0] for error in e.errors() if error["loc"]}
+            log.warning(f"Ignoring stored agent metadata keys outside the schema: {sorted(invalid)}")
+            return {key: value for key, value in v.items() if key not in invalid}
 
 
 class AgentCreatedResponse(BaseModel):
@@ -50,6 +76,13 @@ class ResetResponse(BaseModel):
     deleted_settings: bool
     deleted_memories: bool
     deleted_plugin_folders: bool
+
+
+def _metadata_as_dict(metadata: AgentMetadata | Dict[str, Any] | None) -> Dict[str, Any] | None:
+    """Normalize request metadata (a model, or the unvalidated `{}` default) to a plain dict of the keys actually sent."""
+    if metadata is None:
+        return None
+    return AgentMetadata.model_validate(metadata).model_dump(exclude_unset=True)
 
 
 @router.post("/factory/reset", response_model=ResetResponse)
@@ -112,7 +145,7 @@ async def factory_reset(
     )
 
 
-@router.get("/agents", dependencies=[check_permissions(AuthResource.CHESHIRE_CAT, AuthPermission.READ)])
+@router.get("/agents", response_model=List[AgentResponse], response_model_exclude_unset=True, dependencies=[check_permissions(AuthResource.CHESHIRE_CAT, AuthPermission.READ)])
 async def get_agents() -> List[AgentResponse]:
     """
     Get all agents.
@@ -133,7 +166,7 @@ async def agent_create(
     Create a single agent.
     """
     try:
-        await info.lizard.create_cheshire_cat(request.agent_id, request.metadata)
+        await info.lizard.create_cheshire_cat(request.agent_id, _metadata_as_dict(request.metadata))
         return AgentCreatedResponse(created=True)
     except Exception as e:
         log.error(f"Error creating agent: {e}")
@@ -150,7 +183,7 @@ async def agent_update(
     """
     try:
         await crud_settings.upsert_setting_by_name(
-            info.cheshire_cat.agent_key, Setting(name="metadata", value=request.metadata)  # type: ignore[union-attr]
+            info.cheshire_cat.agent_key, Setting(name="metadata", value=_metadata_as_dict(request.metadata))  # type: ignore[union-attr]
         )
         return AgentUpdatedResponse(updated=True)
     except Exception as e:

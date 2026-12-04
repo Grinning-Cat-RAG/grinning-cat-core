@@ -234,6 +234,7 @@ async def restart(lizard, cheshire_cat, expected):
 @example(operations=[("ingest", "alice.txt", None), ("ingest", "bob.txt", "plugin_error"),
                      ("vector_db", None, "copy_fails")])
 @example(operations=[("ingest", "alice.txt", None), ("vector_db", None, "pod_stops")])
+@example(operations=[("embedder", None, None), ("delete_fails", "alice.txt", None), ("vector_db", None, None)])
 @given(operations=st.lists(operation, min_size=1, max_size=6))
 async def test_the_lifecycle_of_the_sources(lizard, cheshire_cat, monkeypatch, operations, secure_client, secure_client_headers):
     world = World()
@@ -298,9 +299,10 @@ async def test_the_lifecycle_of_the_sources(lizard, cheshire_cat, monkeypatch, o
                 id=uuid.uuid4().hex, vector=[0.1] * size,
                 payload={"page_content": "old knowledge", "metadata": {"source": "old.txt"}},
             )]
-        embedded = {  # the sources with their points: they keep them, in error too
+        embedded = {  # the sources with their points: they keep them, in error too (a deletion the resume completes is not)
             row["source"] for row in await crud_ingestions.list_statuses(agent)
-            if (row["completed_phases"].get("embedding") or {}).get("state") == engine.STATE_COMPLETE
+            if row["status"] != "deleting"
+            and (row["completed_phases"].get("embedding") or {}).get("state") == engine.STATE_COMPLETE
             and row["completed_phases"]["embedding"].get("processed")
         }
 

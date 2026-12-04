@@ -1,4 +1,4 @@
-from typing import List, Dict, Any
+from typing import List, Dict
 from fastapi import APIRouter
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
@@ -15,10 +15,15 @@ from cat.utils import sanitize_permissions
 router = APIRouter(tags=["Users"], prefix="/users")
 
 
+class UserMetadata(BaseModel):
+    """Free-form user metadata: no known keys, extra keys are always allowed."""
+    model_config = ConfigDict(extra="allow")
+
+
 class UserBase(BaseModel):
     username: str = Field(min_length=4)
     permissions: Dict[str, List[str]] = Field(default_factory=get_base_permissions)
-    metadata: Dict[str, Any] | None = Field(default=None)
+    metadata: UserMetadata | None = Field(default=None)
 
     @field_validator("permissions")
     @classmethod
