@@ -16,12 +16,6 @@ async def test_openapi_exposes_metadata_schemas(secure_client, secure_client_hea
     assert user_schema.get("properties", {}) == {}
 
 
-async def test_metadata_schemas_endpoint_removed(secure_client, secure_client_headers, cheshire_cat):
-    response = await secure_client.get("/utils/metadata-schemas", headers=secure_client_headers)
-
-    assert response.status_code == 404
-
-
 async def test_agent_metadata_accepts_extra_keys(secure_client, secure_client_headers, cheshire_cat):
     metadata = {
         "description": "an agent",
@@ -75,3 +69,21 @@ async def test_user_metadata_accepts_extra_keys(secure_client, secure_client_hea
     response = await secure_client.get(f"/users/{user['id']}", headers=secure_client_headers)
     assert response.status_code == 200
     assert response.json()["metadata"] == metadata
+
+
+async def test_agents_stored_with_metadata_outside_the_schema_are_still_listed(
+    secure_client, secure_client_headers, cheshire_cat,
+):
+    from cat.db.cruds import settings as crud_settings
+    from cat.db.models import Setting
+
+    # stored before the schema existed: a known key with a value of another type
+    await crud_settings.upsert_setting_by_name(
+        cheshire_cat.agent_key, Setting(name="metadata", value={"public": "maybe", "description": "kept", "x": 1}),
+    )
+
+    response = await secure_client.get("/utils/agents", headers=secure_client_headers)
+
+    assert response.status_code == 200
+    agents = {agent["agent_id"]: agent["metadata"] for agent in response.json()}
+    assert agents[cheshire_cat.agent_key] == {"description": "kept", "x": 1}

@@ -2,7 +2,7 @@ import os
 import shutil
 from typing import Any, List, Dict
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from cat.auth.connection import AuthorizedInfo
 from cat.auth.permissions import AuthPermission, AuthResource, check_permissions
@@ -40,6 +40,24 @@ class AgentCreateRequest(AgentCloneRequest, AgentUpdateRequest):
 class AgentResponse(BaseModel):
     agent_id: str
     metadata: AgentMetadata
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def skip_stored_values_outside_the_schema(cls, v):
+        """Tolerate metadata stored before the schema typed its known keys: a read must not fail on them.
+
+        A known key whose stored value has another type is left out of the response (and logged); the stored metadata
+        is untouched and the other keys are returned as stored.
+        """
+        if not isinstance(v, dict):
+            return v
+        try:
+            AgentMetadata.model_validate(v)
+            return v
+        except ValidationError as e:
+            invalid = {error["loc"][0] for error in e.errors() if error["loc"]}
+            log.warning(f"Ignoring stored agent metadata keys outside the schema: {sorted(invalid)}")
+            return {key: value for key, value in v.items() if key not in invalid}
 
 
 class AgentCreatedResponse(BaseModel):
