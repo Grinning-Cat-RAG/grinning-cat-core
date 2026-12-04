@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://grinning-cat.dev/schemas/plugin-ui/ui.schema.json",
+  "title": "Plugin UI manifest (schema 1)",
+  "description": "Contract for plugin-exported UI. See README.md for the normative rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "plugin_id", "components"],
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "plugin_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,64}$"
+    },
+    "components": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "destination", "module"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "icon": {
+            "type": "string",
+            "maxLength": 16
+          },
+          "destination": {
+            "enum": ["admin_system", "admin_agent", "instructor", "chatbot"]
+          },
+          "module": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "^(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+$"
+          },
+          "slot": {
+            "enum": [
+              "instructor.tab",
+              "instructor.panel",
+              "chatbot.sidebar",
+              "chatbot.header"
+            ]
+          },
+          "permission": {
+            "$ref": "#/$defs/permission"
+          },
+          "cat_endpoints": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "$ref": "#/$defs/endpoint"
+            }
+          },
+          "launch": {
+            "$ref": "#/$defs/launch"
+          },
+          "rita": {
+            "$ref": "#/$defs/rita"
+          },
+          "order": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "required": ["destination"],
+              "properties": {
+                "destination": {
+                  "enum": ["admin_system", "admin_agent"]
+                }
+              }
+            },
+            "then": {
+              "required": ["permission"],
+              "properties": {
+                "module": {
+                  "pattern": "\\.py$"
+                },
+                "slot": false,
+                "cat_endpoints": false,
+                "launch": false,
+                "rita": false
+              }
+            }
+          },
+          {
+            "if": {
+              "required": ["destination"],
+              "properties": {
+                "destination": {
+                  "const": "instructor"
+                }
+              }
+            },
+            "then": {
+              "required": ["slot", "cat_endpoints", "launch"],
+              "properties": {
+                "module": {
+                  "pattern": "\\.(js|mjs)$"
+                },
+                "slot": {
+                  "enum": ["instructor.tab", "instructor.panel"]
+                },
+                "permission": false
+              }
+            }
+          },
+          {
+            "if": {
+              "required": ["destination"],
+              "properties": {
+                "destination": {
+                  "const": "chatbot"
+                }
+              }
+            },
+            "then": {
+              "required": ["slot", "cat_endpoints", "launch"],
+              "properties": {
+                "module": {
+                  "pattern": "\\.(js|mjs)$"
+                },
+                "slot": {
+                  "enum": ["chatbot.sidebar", "chatbot.header"]
+                },
+                "permission": false
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "permission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource", "permission"],
+      "properties": {
+        "resource": {
+          "enum": [
+            "SYSTEM",
+            "CHESHIRE_CAT",
+            "EMBEDDER",
+            "MEMORY",
+            "CHAT",
+            "SETTING",
+            "LLM",
+            "AGENTIC_WORKFLOW",
+            "AUTH_HANDLER",
+            "FILE_MANAGER",
+            "CHUNKER",
+            "CONTEXT_RETRIEVER",
+            "VECTOR_DATABASE",
+            "USERS",
+            "UPLOAD",
+            "PLUGIN",
+            "ANALYTICS"
+          ]
+        },
+        "permission": {
+          "enum": ["READ", "WRITE", "DELETE"]
+        }
+      }
+    },
+    "endpoint": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^(GET|POST) (?!.*//)(?!.*\\.\\.)(?!.*://)/[A-Za-z0-9._~!$&'()+,;=:@%/-]*\\*?$"
+    },
+    "launch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "icon", "mode"],
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "icon": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "mode": {
+          "enum": ["panel", "modal"]
+        }
+      }
+    },
+    "rita": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.]{1,63}$"
+          }
+        },
+        "write": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.]{1,63}$"
+          }
+        }
+      }
+    }
+  }
+}

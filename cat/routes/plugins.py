@@ -18,6 +18,7 @@ from cat.routes.routes_utils import (
     get_plugins_settings,
     get_plugin_settings,
     has_write_permission,
+    require_loaded_plugin,
     InstallPluginResponse,
     GetPluginDetailsResponse,
     DeletePluginResponse,
@@ -43,6 +44,9 @@ async def get_cheshirecat_available_plugins(
         query = slugify(query, separator="_")
 
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+
     return await get_available_plugins(
         info.lizard.plugin_registry,
         ccat.plugin_manager,
@@ -61,6 +65,8 @@ async def toggle_plugin_cheshirecat(
 
     # access cat instance
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
 
     # check if plugin exists
     if not ccat.is_plugin_manageable(plugin_id):
@@ -77,6 +83,9 @@ async def get_cheshirecat_plugins_settings(
 ) -> PluginsSettingsResponse:
     """Returns the settings of all the plugins"""
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+
     reveal = has_write_permission(info.user.permissions, AuthResource.PLUGIN)
     return await get_plugins_settings(ccat.plugin_manager, ccat.agent_key, reveal=reveal)  # type: ignore[union-attr]
 
@@ -90,8 +99,13 @@ async def get_cheshirecat_plugin_settings(
     plugin_id = slugify(plugin_id, separator="_")
 
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+
     if not ccat.is_plugin_manageable(plugin_id):
         raise CustomNotFoundException("Plugin not found")
+
+    require_loaded_plugin(ccat.plugin_manager, plugin_id)
 
     reveal = has_write_permission(info.user.permissions, AuthResource.PLUGIN)
     return await get_plugin_settings(ccat.plugin_manager, plugin_id, ccat.agent_key, reveal=reveal)  # type: ignore[union-attr]
@@ -108,8 +122,13 @@ async def upsert_cheshirecat_plugin_settings(
 
     # access cat instance
     ccat = info.cheshire_cat
+    if ccat is None:
+        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+
     if not ccat.is_plugin_manageable(plugin_id):
         raise CustomNotFoundException("Plugin not found")
+
+    require_loaded_plugin(ccat.plugin_manager, plugin_id)
 
     # Get the plugin object
     plugin = ccat.plugin_manager.plugins[plugin_id]  # type: ignore[union-attr]
@@ -134,13 +153,16 @@ async def reset_cheshirecat_plugin_settings(
     """Resets the settings of a specific plugin"""
     plugin_id = slugify(plugin_id, separator="_")
 
+    # access cat instance
+    ccat = info.cheshire_cat
+    if ccat is None:
+        raise CustomValidationException("The system agent has no per-agent plugins; use /plugins/system/*")
+
     # Get the factory settings of the plugin
     factory_settings = await crud_plugins.get_setting(info.lizard.agent_key, plugin_id)   # type: ignore[arg-type]
     if factory_settings is None:
         raise CustomNotFoundException("Plugin not found.")
 
-    # access cat instance
-    ccat = info.cheshire_cat
     if not ccat.is_plugin_manageable(plugin_id):
         raise CustomNotFoundException("Plugin not found")
 
@@ -236,6 +258,7 @@ async def get_lizard_plugin_settings(
     plugin_manager = lizard.plugin_manager
     if not plugin_manager.plugin_exists(plugin_id):
         raise CustomNotFoundException("Plugin not found")
+    require_loaded_plugin(plugin_manager, plugin_id)
 
     reveal = has_write_permission(info.user.permissions, AuthResource.SYSTEM)
     return await get_plugin_settings(plugin_manager, plugin_id, lizard.agent_key, reveal=reveal)   # type: ignore[arg-type]
@@ -252,6 +275,7 @@ async def get_lizard_plugin_details(
 
     if not plugin_manager.plugin_exists(plugin_id):
         raise CustomNotFoundException("Plugin not found")
+    require_loaded_plugin(plugin_manager, plugin_id)
 
     active_plugins = await plugin_manager.load_active_plugins_ids_from_db()
     plugin = plugin_manager.plugins[plugin_id]
