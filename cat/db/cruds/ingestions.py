@@ -276,16 +276,45 @@ def _row_folder(agent_id: str, chat_id: str | None) -> str:
     return agent_id if chat_id is None else os.path.join(agent_id, chat_id)
 
 
-async def _source_is_kept(file_manager, agent_id: str, chat_id: str | None, source: str) -> bool:
-    """Whether the canonical bytes of a source are still there: the uploaded file or the copy kept by the RabbitHole."""
+async def _source_is_kept(
+    file_manager, agent_id: str, chat_id: str | None, source: str, listings: Dict[str, set],
+) -> bool:
+    """Whether the canonical bytes of a source are still there: the uploaded file or the copy kept by the RabbitHole.
+
+    A storage without its own ``file_exists`` lists the whole folder at every check: its folders are listed once per
+    pass instead (``listings``, by folder), so a pass costs two listings per scope, not two per source."""
     from cat.rabbit_hole.chunks import FOLDER
+    from cat.services.factory.file_manager import BaseFileManager
 
     folder = _row_folder(agent_id, chat_id)
-    kept = os.path.join(FOLDER, f"{source_id(source)}.source")
-    for name in (source, kept):
-        if await asyncio.to_thread(file_manager.file_exists, name, folder):
-            return True
-    return False
+    kept = f"{source_id(source)}.source"
+    if getattr(type(file_manager), "file_exists", None) is not BaseFileManager.file_exists:
+        for name in (source, os.path.join(FOLDER, kept)):
+            if await asyncio.to_thread(file_manager.file_exists, name, folder):
+                return True
+        return False
+
+    async def names(path: str) -> set:
+        if path not in listings:
+            root = os.path.join(file_manager._root_dir, path)
+            listings[path] = {file.name for file in await asyncio.to_thread(file_manager._list_files, root)}
+        return listings[path]
+
+    return source in await names(folder) or kept in await names(os.path.join(folder, FOLDER))
+
+
+async def _has_points(ccat, agent_id: str, chat_id: str | None, source: str) -> bool | None:
+    """Whether the memory still holds points of the source (``None`` when the store cannot be read)."""
+    collection = str(VectorMemoryType.DECLARATIVE if chat_id is None else VectorMemoryType.EPISODIC)
+    metadata = {"source": source} | ({"chat_id": chat_id} if chat_id is not None else {})
+    try:
+        points, _ = await ccat.vector_memory_handler.get_all_tenant_points(
+            collection, metadata=metadata, with_vectors=False,
+        )
+    except Exception as e:  # noqa: BLE001 - a store failure must not purge anything
+        log.error(f"Agent id: {agent_id}. Ingestion reconcile: cannot read the points of {source}: {e}")
+        return None
+    return bool(points)
 
 
 async def _canonical_urls(ccat, collection: str, chat_id: str | None) -> set | None:
@@ -306,15 +335,19 @@ async def _canonical_urls(ccat, collection: str, chat_id: str | None) -> set | N
 
 
 async def reconcile_statuses(agent_id: str, ccat, chat_id: Any = ALL_SCOPES) -> List[Dict]:
-    """Purge the ``completed`` rows whose canonical source vanished: the file, the URL web points, the conversation.
+    """Purge the ``completed`` rows whose canonical source vanished: a file neither kept nor in memory, a URL without
+    web points.
 
     In-flight rows, failed rows and any other non-terminal state are never touched: their source is legitimately not
-    in the canonical lists yet (or the failure is kept for the user to dismiss). Returns the purged rows.
+    in the canonical lists yet (or the failure is kept for the user to dismiss). The rows of a chat that no longer
+    exists are left to the ingestion resume, which removes their points and kept files with them. Returns the purged
+    rows.
 
     A store failure (file manager, vector database) leaves the row in place: a transient error must not hide states.
     """
     purged: List[Dict] = []
     url_cache: Dict[tuple, set | None] = {}
+    listings: Dict[str, set] = {}
     for row in await list_statuses(agent_id, chat_id):
         if row.get("status") != IngestionStatus.COMPLETED.value:
             continue
@@ -323,18 +356,19 @@ async def reconcile_statuses(agent_id: str, ccat, chat_id: Any = ALL_SCOPES) -> 
             continue
 
         if scope is not None and not await crud_conversations.get_user_id_from_conversation_keys(agent_id, scope):
-            await delete_status(agent_id, scope, source)
-            purged.append(row)
-            continue
+            continue  # an orphaned chat source: purging the row alone would leave its points behind for good
 
         gone = False
         type_ = row.get("type")
         if type_ == "file":
             try:
-                gone = not await _source_is_kept(ccat.file_manager, agent_id, scope, source)
+                gone = not await _source_is_kept(ccat.file_manager, agent_id, scope, source, listings)
             except Exception as e:  # noqa: BLE001 - a store failure must not purge anything
                 log.error(f"Ingestion reconcile: cannot check the file {source}: {e}")
                 continue
+            # a file ingested without being stored (``store_file=False``) is in memory all the same
+            if gone:
+                gone = await _has_points(ccat, agent_id, scope, source) is False
         elif type_ == "url":
             collection = str(VectorMemoryType.DECLARATIVE if scope is None else VectorMemoryType.EPISODIC)
             if scope not in url_cache:

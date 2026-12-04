@@ -501,3 +501,13 @@ async def test_a_legacy_top_level_warnings_does_not_break_the_status(secure_clie
     assert response.status_code == 200
     row = response.json()[0]
     assert row["warnings"] == []
+
+
+async def test_the_state_of_a_file_not_kept_stays_while_its_points_are_stored(
+    secure_client, secure_client_headers, cheshire_cat, files,
+):
+    await ingest(cheshire_cat, store_file=False)
+
+    response = await secure_client.get("/ingestion/status", headers=secure_client_headers)
+
+    assert [r["source"] for r in response.json()] == ["story.txt"]

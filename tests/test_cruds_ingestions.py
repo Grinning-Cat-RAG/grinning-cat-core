@@ -15,6 +15,7 @@ from cat.db.cruds import plugins as crud_plugins
 from cat.db.cruds import settings as crud_settings
 from cat.db.cruds.ingestions import IngestionStatus
 from cat.db.database import get_async_db
+from cat.services.factory.file_manager import BaseFileManager
 
 hypothesis = pytest.importorskip("hypothesis")
 from hypothesis import HealthCheck, settings, strategies as st  # noqa: E402
@@ -610,15 +611,42 @@ class FakeFileManager:
 
 
 class FakeVectorMemory:
-    def __init__(self, urls=()):
+    def __init__(self, urls=(), points=(), broken=False):
         self.urls = set(urls)
+        self.points = set(points)
+        self.broken = broken
 
     async def get_all_tenant_points_from_web(self, collection_name):
         return [SimpleNamespace(payload={"metadata": {"source": url}}) for url in self.urls], None
 
+    async def get_all_tenant_points(self, collection_name, metadata=None, with_vectors=True):
+        if self.broken:
+            raise ConnectionError("vector database down")
+        return [SimpleNamespace()] if metadata["source"] in self.points else [], None
 
-def fake_ccat(files=(), urls=()):
-    return SimpleNamespace(file_manager=FakeFileManager(files), vector_memory_handler=FakeVectorMemory(urls))
+
+class ListingFileManager:
+    """A storage without its own ``file_exists``: the default one lists the folder at every check."""
+    file_exists = BaseFileManager.file_exists
+
+    def __init__(self, files=()):
+        self._root_dir = "/storage"
+        self.files = set(files)
+        self.listed = []
+
+    def _list_files(self, remote_root_dir):
+        self.listed.append(remote_root_dir)
+        prefix = remote_root_dir.rstrip("/") + "/"
+        return [
+            SimpleNamespace(name=path[len(prefix):])
+            for path in self.files if path.startswith(prefix) and "/" not in path[len(prefix):]
+        ]
+
+
+def fake_ccat(files=(), urls=(), points=(), broken=False):
+    return SimpleNamespace(
+        file_manager=FakeFileManager(files), vector_memory_handler=FakeVectorMemory(urls, points, broken),
+    )
 
 
 async def test_the_embedder_and_chunker_names_round_trip():
@@ -644,6 +672,31 @@ async def test_reconcile_purges_a_completed_file_whose_file_vanished():
 
     assert [row["source"] for row in purged] == ["gone.pdf"]
     assert await crud_ingestions.get_status("a1", KB, "gone.pdf") is None
+
+
+@pytest.mark.parametrize("ccat", [fake_ccat(points={"memo.pdf"}), fake_ccat(broken=True)], ids=["in-memory", "store-down"])
+async def test_reconcile_keeps_a_completed_file_not_kept_while_its_points_may_be_stored(ccat):
+    await _create(source="memo.pdf")
+    await crud_ingestions.update_status("a1", KB, "memo.pdf", status="completed")
+
+    purged = await crud_ingestions.reconcile_statuses("a1", ccat, KB)
+
+    assert purged == []
+    assert await crud_ingestions.get_status("a1", KB, "memo.pdf") is not None
+
+
+async def test_reconcile_lists_each_folder_once_on_a_storage_that_lists_to_check_a_file():
+    kept = f"/storage/a1/.rabbithole/{crud_ingestions.source_id('kept.pdf')}.source"
+    storage = ListingFileManager({"/storage/a1/up.pdf", kept})
+    for source in ("up.pdf", "kept.pdf", "gone.pdf", "other.pdf"):
+        await _create(source=source)
+        await crud_ingestions.update_status("a1", KB, source, status="completed")
+    ccat = SimpleNamespace(file_manager=storage, vector_memory_handler=FakeVectorMemory())
+
+    purged = await crud_ingestions.reconcile_statuses("a1", ccat, KB)
+
+    assert sorted(row["source"] for row in purged) == ["gone.pdf", "other.pdf"]
+    assert sorted(storage.listed) == ["/storage/a1", "/storage/a1/.rabbithole"]
 
 
 async def test_reconcile_keeps_a_completed_file_that_is_still_there():
@@ -682,14 +735,14 @@ async def test_reconcile_purges_a_completed_url_without_web_points_and_keeps_one
     assert await crud_ingestions.get_status("a1", KB, "https://kept.org/page") is not None
 
 
-async def test_reconcile_purges_a_chat_row_whose_conversation_is_gone():
+async def test_reconcile_leaves_a_chat_row_whose_conversation_is_gone_to_the_resume():
     await _create(chat_id="c1", source="chat.pdf")
     await crud_ingestions.update_status("a1", "c1", "chat.pdf", status="completed")
 
-    purged = await crud_ingestions.reconcile_statuses("a1", fake_ccat(files={"chat.pdf"}), "c1")
+    purged = await crud_ingestions.reconcile_statuses("a1", fake_ccat(), "c1")
 
-    assert [row["source"] for row in purged] == ["chat.pdf"]
-    assert await crud_ingestions.get_status("a1", "c1", "chat.pdf") is None
+    assert purged == []  # the resume removes its points and kept files together with the row
+    assert await crud_ingestions.get_status("a1", "c1", "chat.pdf") is not None
 
 
 def test_source_warnings_are_aggregated_and_normalized():
@@ -712,3 +765,16 @@ def test_source_warnings_are_aggregated_and_normalized():
     assert warnings[0]["detail"] == "x"
     assert crud_ingestions.normalize_warning_code("A--B") == "a_b"
     assert crud_ingestions.normalize_warning_code(42) == crud_ingestions.WARNING_CODE_UNKNOWN
+
+
+async def test_reconcile_keeps_a_completed_file_when_the_storage_cannot_be_listed():
+    class DownStorage(ListingFileManager):
+        def _list_files(self, remote_root_dir):
+            raise ConnectionError("storage down")
+
+    await _create(source="doc.pdf")
+    await crud_ingestions.update_status("a1", KB, "doc.pdf", status="completed")
+    ccat = SimpleNamespace(file_manager=DownStorage(), vector_memory_handler=FakeVectorMemory())
+
+    assert await crud_ingestions.reconcile_statuses("a1", ccat, KB) == []
+    assert await crud_ingestions.get_status("a1", KB, "doc.pdf") is not None

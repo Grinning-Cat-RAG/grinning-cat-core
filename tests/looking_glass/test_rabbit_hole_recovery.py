@@ -13,6 +13,7 @@ from cat.db import crud
 from cat.db.cruds import conversations as crud_conversations
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds import users as crud_users
+from cat.db.database import get_async_db
 from cat.looking_glass import CheshireCat
 from cat.rabbit_hole import RabbitHole, chunks, engine, recovery
 from cat.rabbit_hole.phases import IngestionPhase, IngestionSource, PhaseResult
@@ -1495,3 +1496,16 @@ async def test_the_resume_purges_the_sources_of_a_destroyed_chat(lizard, cheshir
 
     assert await crud_ingestions.get_status(cheshire_cat.agent_key, "gone-chat", "orphan.txt") is None
     assert await crud_ingestions.get_status(cheshire_cat.agent_key, "chat-1", "kept.txt") is not None
+
+
+async def test_the_resume_purges_the_points_of_a_completed_source_of_a_destroyed_chat(lizard, cheshire_cat, files):
+    stray = await chat_of_a_user(cheshire_cat)
+    await ingest(stray, "orphan.txt")
+    assert await points_of(cheshire_cat, "orphan.txt", VectorMemoryType.EPISODIC)
+    # the chat is gone, but its teardown did not reach the source (e.g. the worker died)
+    await get_async_db().delete(crud_conversations.owner_key(cheshire_cat.agent_key, "chat-1"))
+
+    await recovery.resume_agent(lizard, cheshire_cat.agent_key)
+
+    assert await crud_ingestions.get_status(cheshire_cat.agent_key, "chat-1", "orphan.txt") is None
+    assert await points_of(cheshire_cat, "orphan.txt", VectorMemoryType.EPISODIC) == []
