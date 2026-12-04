@@ -102,7 +102,7 @@ def mask_secret_values(value: Any, reveal: bool) -> Any:
     the same rule used to encrypt values at rest) and the value is a non-empty string.
     This mirrors the upstream behaviour of hiding ``*_key``/``*_secret``/``*_password``
     values, but only towards callers that lack WRITE permission on the settings resource,
-    so read-modify-write clients (SDK, ADMIN, RITA) keep the real values.
+    so read-modify-write clients (SDK, ADMIN) keep the real values.
     """
     if reveal or not isinstance(value, dict):
         return value

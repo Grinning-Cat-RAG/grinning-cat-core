@@ -14,7 +14,7 @@ Coverage:
     included, translated by ``ConnectionAuth`` into ``CustomNotFoundException``
     (HTTP) / ``WebSocketException(code=1008)`` (WS),
 (c) the read paths return the 4 settings in normal mode: the core's
-    ``GET /plugins/system/settings/mgmt_message`` (the RITA read path) and the
+    ``GET /plugins/system/settings/mgmt_message`` (the read path of an external client) and the
     plugin's own ``GET /mgmt_message/settings``, which also serves the schema,
 (d) ``management_active=false`` is a no-op for any principal.
 
@@ -339,7 +339,7 @@ async def test_http_gateway_allows_the_instance_out_of_management_mode(monkeypat
 
 # ---------------------------------------------------------------------------
 # (c) normal-mode reads: the core's GET /plugins/system/settings/mgmt_message
-# (SYSTEM READ, the RITA path) and the plugin's own GET /mgmt_message/settings
+# (SYSTEM READ, the external-client path) and the plugin's own GET /mgmt_message/settings
 # ---------------------------------------------------------------------------
 
 async def test_get_plugin_settings_normal_mode(secure_client, secure_client_headers, cheshire_cat):
@@ -351,7 +351,7 @@ async def test_get_plugin_settings_normal_mode(secure_client, secure_client_head
     }
     await _store(payload)
 
-    # admin (system agent) reads the global settings — this is the RITA read
+    # admin (system agent) reads the global settings — this is the external-client read
     # path, served by the core's system plugin-settings route.
     response = await secure_client.get(
         "/plugins/system/settings/mgmt_message", headers=secure_client_headers

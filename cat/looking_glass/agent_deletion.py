@@ -1,9 +1,12 @@
 """Complete agent-teardown protocol for the delete-while-ingest hardening.
 
 The delete flow writes the persistent marker ``agents:{agent_id}:ingestion:delete``
-(no TTL) at the START of the agent teardown, so in-flight ingestion workers
-(EffING's ``ingestion_canceled``) see it and self-abort while the teardown is
-still running. Invariant: marker present <=> teardown incomplete.
+(no TTL) at the START of the agent teardown. Invariant: marker present <=>
+teardown incomplete. The marker makes an interrupted teardown resumable
+(``complete_pending_deletes`` at boot) and makes a create of the same agent id
+complete the teardown first (``BillTheLizard.create_cheshire_cat``). In-flight
+ingestion workers do not read it: they stop on their own once the teardown
+removes the agent and the rows of its sources (``RabbitHole._is_still_wanted``).
 
 This module owns the whole protocol, not just the marker:
 
@@ -26,16 +29,15 @@ marker remains" genuinely means the cascade already ran and there is nothing
 left to purge.
 
 The destroy hook fires AFTER the wipe: a plugin handler may delete and
-re-store the marker (EffING's ``clear_agent``), which is harmless once the
-namespace holds nothing else. Firing it before the wipe would let a crash
+re-store the marker, which is harmless once the namespace holds nothing
+else. Firing it before the wipe would let a crash
 between the plugin's delete and re-store lose the marker while the master
 key, settings and conversations still exist.
 
 This module is the single source of truth for the marker key and its schema:
-the core owns ``agents:{agent_id}:ingestion:delete`` and the helpers below, and
-ingestion plugins import them (EffING's ``registry`` re-exports
-``delete_marker_key`` and the helpers) instead of re-declaring copies. The
-schema is ``{"delete_marker": True, "started_at": <unix float>}``; reads stay
+the core owns ``agents:{agent_id}:ingestion:delete`` and the helpers below; a
+plugin that needs the key imports ``delete_marker_key`` instead of re-declaring
+it. The schema is ``{"delete_marker": True, "started_at": <unix float>}``; reads stay
 presence-only, so legacy ``{"delete_marker": True}`` markers keep working and
 are rewritten on the next teardown.
 
@@ -117,17 +119,17 @@ def _delete_marker_key(agent_id: str) -> str:
     return f"{DEFAULT_AGENTS_KEY}:{agent_id}:ingestion:delete"
 
 
-#: Public name of the key helper: the cross-repo contract ingestion plugins
-#: import. The underscore-prefixed name stays for internal core callers.
+#: Public name of the key helper, for plugins. The underscore-prefixed name
+#: stays for internal core callers.
 delete_marker_key = _delete_marker_key
 
 
 async def set_delete_marker(agent_id: str) -> None:
     """Write the deletion marker for an agent (idempotent).
 
-    Called at the START of the teardown so in-flight ingestion workers see
-    the marker and self-abort. The marker is persistent (no TTL) and is
-    removed only once the memory and files are gone.
+    Called at the START of the teardown, so a teardown interrupted at any
+    later point is resumed. The marker is persistent (no TTL) and is removed
+    only once the memory and files are gone.
     """
     await crud.store(
         _delete_marker_key(agent_id),
@@ -175,8 +177,9 @@ async def wait_for_ingestion_quiesce(
     would otherwise keep the loop running for the whole timeout), and treats
     a row as busy only when it has a ``status`` outside the terminal set.
     Sleeps ``poll_seconds`` between polls until settled or the deadline; on
-    timeout it logs a warning and returns. The marker is the broadcast that
-    makes workers self-abort, so this is bounded assurance, not a hard gate.
+    timeout it logs a warning and returns: this is bounded assurance, not a
+    hard gate. A worker still running stops on its own once the cascade
+    removes the rows of its source and the wipe removes the agent.
     """
     marker_key = _delete_marker_key(agent_id)
     pattern = f"{DEFAULT_AGENTS_KEY}:{escape_glob(agent_id)}:ingestion:*"
@@ -204,7 +207,7 @@ async def wait_for_ingestion_quiesce(
         if time.monotonic() >= deadline:
             log.warning(
                 f"Agent {agent_id}: ingestion still active after {quiesce_seconds}s, "
-                "proceeding with teardown (marker broadcast; workers self-abort)"
+                "proceeding with teardown (the workers stop once the agent is removed)"
             )
             return
 

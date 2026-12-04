@@ -105,7 +105,7 @@ class CheshireCat(BotMixin, NonCopyableMixin):
         """Destroy all data from the cat.
 
         Delegates the whole teardown to ``complete_agent_teardown``: write the
-        deletion marker FIRST (so in-flight ingestion workers self-abort), then
+        deletion marker FIRST (so an interrupted teardown is resumed), then
         quiesce, purge memory and files, wipe the ``agents:<id>:*`` namespace,
         fire ``after_cheshire_cat_destroy`` and clear the marker LAST. The
         inline steps this method used to repeat (``destroy_memory``, the file
