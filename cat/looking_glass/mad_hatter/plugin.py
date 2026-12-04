@@ -25,7 +25,6 @@ from pydantic import BaseModel, ValidationError
 from cat.db.cruds import plugins as crud_plugins
 from cat.db.database import DEFAULT_SYSTEM_KEY
 from cat.log import log
-from cat.looking_glass.mad_hatter.decorators.experimental.form import CatForm
 from cat.looking_glass.mad_hatter.decorators.experimental.mcp_client import CatMcpClient
 from cat.looking_glass.mad_hatter.decorators.endpoint import CatEndpoint
 from cat.looking_glass.mad_hatter.decorators.hook import CatHook
@@ -71,7 +70,7 @@ class Plugin:
         self._manifest = self._load_manifest()
 
         self._hooks: List[CatHook] = []  # list of plugin hooks
-        self._procedures: List[CatProcedure] = []  # list of plugin procedures (tools + forms)
+        self._procedures: List[CatProcedure] = []  # list of plugin procedures (tools + MCP clients)
         self._endpoints: List[CatEndpoint] = []  # list of plugin endpoints
 
         # list of @plugin decorated functions overriding default plugin behaviour
@@ -780,7 +779,6 @@ class Plugin:
                 hooks += getmembers(plugin_module, lambda obj: isinstance(obj, CatHook))
                 procedures += (
                         getmembers(plugin_module, lambda obj: isinstance(obj, CatTool)) +
-                        getmembers(plugin_module, lambda obj: isinstance(obj, CatForm) and not isabstract(obj) and obj.autopilot) +
                         getmembers(plugin_module, lambda obj: isinstance(obj, CatMcpClient) and not isabstract(obj))
                 )
                 endpoints += getmembers(plugin_module, lambda obj: isinstance(obj, CatEndpoint))
@@ -862,10 +860,6 @@ class Plugin:
     @property
     def tools(self) -> List[CatTool]:
         return [p for p in self._procedures if isinstance(p, CatTool)]
-
-    @property
-    def forms(self) -> List[CatForm]:
-        return [p for p in self._procedures if isinstance(p, CatForm)]
 
     @property
     def mcp_clients(self) -> List[CatMcpClient]:

@@ -66,3 +66,26 @@ async def test_file_handler_pdf(lizard, cheshire_cat, secure_client, secure_clie
 
     file_handlers = await cheshire_cat.file_handlers()
     assert "application/pdf" in file_handlers
+
+
+async def test_embed_procedures_clears_stale_points_when_no_procedure_is_left(cheshire_cat, monkeypatch):
+    """A plugin whose procedures are gone (removed, or no longer loading) must not leave its old triggers behind, even
+    when the agent has no procedure left: each turn would fail to rebuild them."""
+    import uuid
+
+    from cat.services.factory.embedder import embedding_size
+    from cat.services.memory.models import PointStruct, VectorMemoryType
+
+    procedural = str(VectorMemoryType.PROCEDURAL)
+    handler = cheshire_cat.vector_memory_handler
+    size = await embedding_size(await cheshire_cat.embedder())
+    await handler.add_points_to_tenant(
+        procedural,
+        [PointStruct(id=uuid.uuid4().hex, vector=[0.1] * size, payload={"page_content": "a removed procedure"})],
+    )
+    monkeypatch.setattr(type(cheshire_cat.plugin_manager), "procedures", property(lambda self: []))
+
+    await cheshire_cat.embed_procedures()
+
+    points, _ = await handler.get_all_tenant_points(procedural, with_vectors=False)
+    assert points == []

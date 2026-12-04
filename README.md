@@ -31,7 +31,7 @@ The Grinning Cat is a framework to build custom AI agents:
 - 🧩 Built-in plugins
   - 🪛 Extend core components (file managers, LLMs, vector databases)
   - ✂️ Customizable chunking and embedding
-  - 🛠 Custom tools, forms, endpoints, MCP clients
+  - 🛠 Custom tools, endpoints, MCP clients
   - 🪛 LLM callbacks
 - 🌐 Customizable integration of **MCP clients**, such as LangSmith or LlamaIndex 
 - 🏛 Easy to use Admin Panel (available with the repository [Grinning-Cat-RAG/grinning-cat-admin](https://www.github.com/Grinning-Cat-RAG/grinning-cat-admin))
@@ -386,43 +386,34 @@ def socks_prices(color, cat):
 
 <details>
     <summary>
-        Conversational Forms
+        Collecting structured data (instead of conversational forms)
     </summary>
 
+Conversational forms (`CatForm`, `@form`) have been removed: today's LLMs fill typed tool arguments natively, and ask
+the user for what is missing in the normal conversation. Declare the fields as typed, described arguments of a tool.
+Types and constraints become the tool's input schema, and the arguments are validated against them before the tool
+runs: values are converted to the declared types (e.g. `"2"` to `2` for an `int`, `3.14` to `"3.14"` for a `str`), and
+an invalid or missing argument goes back to the LLM as an error message, so that it asks the user again (the tool does
+not run). Arguments without annotation accept any value. To send an error message to the LLM from the tool, raise
+`langchain_core.tools.ToolException` (a pydantic `ValidationError` raised by the tool goes back to the LLM too); any
+other exception is not sent back to the LLM, and the agent answers without the tools.
+
 ```python
-from enum import Enum
-from pydantic import BaseModel, Field
+from typing import Annotated, Literal
+from pydantic import Field
 
-from cat import CatForm, form
-
-
-class PizzaBorderEnum(Enum):
-    HIGH = "high"
-    LOW = "low"
+from cat import tool
 
 
-# simple pydantic model
-class PizzaOrder(BaseModel):
-    pizza_type: str
-    pizza_border: PizzaBorderEnum
-    phone: str = Field(max_length=10)
-
-
-@form
-class PizzaForm(CatForm):
-    name = "pizza_order"
-    description = "Pizza Order"
-    model_class = PizzaOrder
-    examples = ["order a pizza", "I want pizza"]
-    stop_examples = [
-        "stop pizza order",
-        "I do not want a pizza anymore",
-    ]
-
-    ask_confirm: bool = True
-
-    def submit(self, form_data) -> str:
-        return f"Form submitted: {form_data}"
+@tool(examples=["order a pizza", "I want pizza"])
+def pizza_order(
+    pizza_type: Annotated[str, Field(description="The pizza to order, e.g. Margherita")],
+    pizza_border: Literal["high", "low"],
+    phone: Annotated[str, Field(max_length=10)],
+    cat,
+):
+    """Order a pizza. Ask the user for any missing detail before calling this tool."""
+    return f"Order received: {pizza_type}, {pizza_border} border, phone {phone}"
 ```
 </details>
 

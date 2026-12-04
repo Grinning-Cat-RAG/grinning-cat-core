@@ -9,7 +9,6 @@ from .auth.permissions import (
 from .env import get_env
 from .log import log
 from .looking_glass import AgenticWorkflowTask, AgenticWorkflowOutput, BillTheLizard, CheshireCat, StrayCat
-from .looking_glass.mad_hatter.decorators.experimental.form import form, CatForm
 from .looking_glass.mad_hatter.decorators.experimental.mcp_client import mcp_client, CatMcpClient
 from .looking_glass.mad_hatter.decorators.endpoint import endpoint
 from .looking_glass.mad_hatter.decorators.hook import hook
@@ -44,7 +43,6 @@ __all__ = [
     "BaseFileManager",
     "BaseVectorDatabaseHandler",
     "BillTheLizard",
-    "CatForm",
     "CatMcpClient",
     "CatMessage",
     "CatProcedureType",
@@ -70,7 +68,6 @@ __all__ = [
     "check_permissions",
     "check_websocket_permissions",
     "endpoint",
-    "form",
     "get_caller_info",
     "get_env",
     "hook",

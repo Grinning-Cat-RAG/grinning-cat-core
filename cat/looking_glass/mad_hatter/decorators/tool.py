@@ -1,14 +1,51 @@
 import importlib
 import inspect
-from typing import Callable, List, Dict
+import weakref
+from typing import Any, Callable, List, Dict
 from langchain_core.documents import Document as LangChainDocument
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from fastmcp.tools.function_tool import ParsedFunction
-from pydantic import ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 from slugify import slugify
 
 from cat.looking_glass.mad_hatter.procedures import CatProcedure, CatProcedureType
 from cat.services.memory.models import DocumentRecall
+
+
+# the model validating the arguments of each tool function, built once: the procedures are rebuilt at every turn
+_ARGUMENTS_MODELS: "weakref.WeakKeyDictionary[Callable, type[BaseModel]]" = weakref.WeakKeyDictionary()
+
+
+def _arguments_model(func: Callable) -> type[BaseModel]:
+    """The arguments the LLM fills (all of them but ``cat``), as a pydantic model: the annotations of the function,
+    resolved in its module (string annotations included), with their defaults. An argument without annotation accepts
+    any value."""
+    if (model := _ARGUMENTS_MODELS.get(func)) is None:
+        fields: Dict[str, Any] = {
+            name: (
+                Any if param.annotation is inspect.Parameter.empty else param.annotation,
+                ... if param.default is inspect.Parameter.empty else param.default,
+            )
+            for name, param in inspect.signature(func).parameters.items()
+            if name != "cat" and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        }
+        model = create_model(  # type: ignore[call-overload]
+            f"{func.__name__}_arguments",
+            # LLMs often send a number (an answer like 3.14) for a string argument
+            __config__=ConfigDict(arbitrary_types_allowed=True, extra="ignore", coerce_numbers_to_str=True),
+            __module__=func.__module__,
+            **fields,
+        )
+        _ARGUMENTS_MODELS[func] = model
+    return model
+
+
+def _validation_message(tool_name: str, error: ValidationError) -> str:
+    details = "; ".join(f"{'.'.join(str(part) for part in e['loc'])}: {e['msg']}" for e in error.errors())
+    return (
+        f"Invalid arguments for tool `{tool_name}`: {details}. "
+        f"Ask the user for the correct values, then call the tool again."
+    )
 
 
 class CatTool(CatProcedure):
@@ -29,6 +66,7 @@ class CatTool(CatProcedure):
         self.input_schema = input_schema  # type: ignore[assignment]
         self.output_schema = output_schema  # type: ignore[assignment]
         self.examples = examples or []
+        self._arguments_model = _arguments_model(func)  # fails at plugin load, not in a conversation
 
     def __repr__(self) -> str:
         return f"CatTool(name={self.name}, description={self.description})"
@@ -116,30 +154,33 @@ class CatTool(CatProcedure):
         )
 
     def _get_function(self) -> Callable:
-        # wrap func to inject the cat instance if func has the cat argument
+        """The function the agent calls: the arguments of the LLM are validated first (an invalid or missing one is
+        a ``ToolException``, its message goes back to the LLM), the ones the function does not declare are dropped,
+        and the cat is passed as ``cat`` when the function declares it."""
         original_func = self.func
-        if "cat" not in original_func.__code__.co_varnames or self.stray is None:  # type: ignore[union-attr]
-            return self.func  # type: ignore[return-value]
-
+        model = self._arguments_model
         stray = self.stray
+        with_cat = "cat" in inspect.signature(original_func).parameters and stray is not None  # type: ignore[arg-type]
+        tool_name = self.name
 
-        # create a closure to capture self.stray
+        def arguments(kwargs: Dict) -> Dict:
+            try:
+                validated = model.model_validate(kwargs)
+            except ValidationError as e:
+                raise ToolException(_validation_message(tool_name, e)) from e
+            values = {name: getattr(validated, name) for name in type(validated).model_fields}
+            if with_cat:
+                values["cat"] = stray
+            return values
+
         if inspect.iscoroutinefunction(original_func):
-            async def func_with_cat(*args, **kwargs):
-                sig = inspect.signature(original_func)
-                valid_params = set(sig.parameters.keys())
-                filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-                filtered_kwargs["cat"] = stray
-                return await original_func(*args, **filtered_kwargs)
+            async def validated_func(**kwargs):
+                return await original_func(**arguments(kwargs))
         else:
-            def func_with_cat(*args, **kwargs):
-                sig = inspect.signature(original_func)
-                valid_params = set(sig.parameters.keys())
-                filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-                filtered_kwargs["cat"] = stray
-                return original_func(*args, **filtered_kwargs)
+            def validated_func(**kwargs):
+                return original_func(**arguments(kwargs))  # type: ignore[misc]
 
-        return func_with_cat
+        return validated_func
 
     async def langchainfy(self) -> StructuredTool:
         """
@@ -156,6 +197,7 @@ class CatTool(CatProcedure):
             "name": self.name,
             "description": description,
             "args_schema": self.input_schema,
+            "handle_tool_error": True,  # an invalid argument goes back to the LLM, which asks the user again
         }
         fnc = self._get_function()
         kwargs["coroutine" if inspect.iscoroutinefunction(fnc) else "func"] = fnc  # type: ignore[assignment]
@@ -177,6 +219,8 @@ def tool(
     Make tools out of functions, can be used with or without arguments.
     Requires:
         - Function must have a docstring
+    The arguments the LLM passes are validated against the annotations of the function (all of them but ``cat``) before
+    it runs: an invalid or missing one goes back to the LLM as an error message.
     Examples:
         .. code-block:: python
             @tool

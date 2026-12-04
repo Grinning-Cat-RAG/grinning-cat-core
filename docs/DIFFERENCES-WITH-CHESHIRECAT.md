@@ -46,7 +46,7 @@ This version allows you to configure the RAG per chatbot, meaning that you can u
 The Grinning Cat can integrate several MCP clients, such as
 [LangSmith](https://www.langchain.com/langsmith) or [LlamaIndex](https://www.llamaindex.ai/).
 The original version did not support any MCP client.
-MCP clients can be added via plugins, by using the `@mcp_client` decorator, similarly to the `@form` decorator.
+MCP clients can be added via plugins, by using the `@mcp_client` decorator on a `CatMcpClient` subclass.
 
 ```python
 from typing import List, Any

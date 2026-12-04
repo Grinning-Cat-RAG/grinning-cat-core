@@ -36,7 +36,7 @@ class CheshireCat(BotMixin, NonCopyableMixin):
     It contains references to all the main modules and is responsible for the bootstrapping of the application.
 
     In most cases you will not need to interact with this class directly, but rather with class `StrayCat` which will be
-    available in your plugin's hooks, tools, forms end endpoints.
+    available in your plugin's hooks, tools and endpoints.
     """
     def __init__(self, agent_id: str):
         """
@@ -199,7 +199,10 @@ class CheshireCat(BotMixin, NonCopyableMixin):
             for t in await p.to_document_recall()
             if pt is None or p.type == pt
         ]
+        collection_name = str(VectorMemoryType.PROCEDURAL)
         if not documents:
+            # no procedure left (e.g. its plugin was removed or no longer loads): its old triggers must go too
+            await self.vector_memory_handler.delete_tenant_points(collection_name)
             return
 
         # Single batched embed call — much cheaper than N × embed_query, and offloaded
@@ -234,7 +237,6 @@ class CheshireCat(BotMixin, NonCopyableMixin):
         ]
 
         log.info(f"Agent id: {self._id}. Embedding procedures in vector memory")
-        collection_name = str(VectorMemoryType.PROCEDURAL)
 
         # first, clear all existing procedural embeddings
         await self.vector_memory_handler.delete_tenant_points(collection_name)

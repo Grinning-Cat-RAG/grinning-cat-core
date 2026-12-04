@@ -11,7 +11,7 @@ scheduled_job_id = "re_embed_tools"
 # pickle/serialize it by its fully qualified import path.
 # All runtime context is passed explicitly via kwargs.
 async def re_embed_tools():
-    """Re-embed all procedures (tools, forms, MCP clients) for all CheshireCat instances"""
+    """Re-embed all procedures (tools, MCP clients) for all CheshireCat instances"""
     global scheduled_job_id
 
     lizard = BillTheLizard()

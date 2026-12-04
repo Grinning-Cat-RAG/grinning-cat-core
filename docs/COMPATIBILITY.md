@@ -77,3 +77,17 @@ Since the Vector Database could be specific for each instance of the Grinning Ca
 is no more available. Use `cat.vector_memory_handler` instead. In case of missing methods in the Vector Database, you can
 create your own Vector Handler extending `BaseVectorDatabaseHandler`, or you can extend the existing
 Qdrant-based Vector Handler, `QdrantHandler`.
+
+### Conversational forms removed
+`CatForm` and the `@form` decorator are no longer available: a plugin importing them fails to load. Collect structured
+data with a `@tool` whose arguments are typed and described (see the README example): the LLM fills them, and asks the
+user for the missing ones in the conversation. The arguments are validated against the tool's signature before it runs:
+an invalid or missing one goes back to the LLM as an error message, and the tool does not run.
+
+### Tool arguments validated
+The arguments of a `@tool` are now validated against its annotations before the tool runs, and converted to the
+declared types: a tool receives an `int` as `int` even when the LLM sends `"2"`, a number as a string for a `str`
+argument, and a pydantic model as a model instance (no longer as a dict). An invalid or missing argument is sent back
+to the LLM as an error message, and the tool does not run; so is a `ToolException` raised by the tool (before, it
+stopped the tools of the turn). Arguments without annotation accept any value, but a required one must be present. The plugin details returned by `GET /plugins/` no longer include
+`local_info.forms`.

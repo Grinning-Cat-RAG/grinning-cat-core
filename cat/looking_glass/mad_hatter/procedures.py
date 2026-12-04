@@ -9,7 +9,6 @@ from cat.utils import Enum
 
 
 class CatProcedureType(Enum):
-    FORM = "form"
     TOOL = "tool"
     MCP = "mcp"
 

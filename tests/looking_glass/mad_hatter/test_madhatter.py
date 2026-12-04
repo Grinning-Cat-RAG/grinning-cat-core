@@ -40,7 +40,7 @@ async def _test_on_plugin_manager(plugin_manager):
         assert h.priority >= 0.0
 
     # finds procedures
-    assert len(plugin_manager.procedures_registry) == 0  # no procedure in core plugins, i.e., no tools or forms
+    assert len(plugin_manager.procedures_registry) == 0  # no procedure in core plugins, i.e., no tools or MCP clients
 
 
 async def test_instantiation_discovery_for_lizard(lizard):
@@ -73,9 +73,8 @@ async def test_plugin_install(lizard, plugin_is_flat):
 
     # plugin is activated by default
     assert len(plugin_manager.plugins["mock_plugin"].hooks) == 3
-    assert len(plugin_manager.plugins["mock_plugin"].procedures) == 4
+    assert len(plugin_manager.plugins["mock_plugin"].procedures) == 3
     assert len(plugin_manager.plugins["mock_plugin"].tools) == 2
-    assert len(plugin_manager.plugins["mock_plugin"].forms) == 1
     assert len(plugin_manager.plugins["mock_plugin"].mcp_clients) == 1
 
     # tool found
@@ -151,7 +150,7 @@ async def test_plugin_uninstall(lizard, plugin_is_flat):
     for h_name, h_list in plugin_manager.hooks.items():
         assert len(h_list) >= 1
         assert h_list[0].plugin_id in core_plugins
-    assert len(plugin_manager.procedures_registry) == 0  # no procedure in core plugins, i.e., no tools or forms
+    assert len(plugin_manager.procedures_registry) == 0  # no procedure in core plugins, i.e., no tools or MCP clients
 
     # list of active plugins in DB is correct
     active_plugins = await plugin_manager.load_active_plugins_ids_from_db()

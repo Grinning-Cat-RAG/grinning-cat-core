@@ -17,7 +17,7 @@ async def _check_installed_in_cat(secure_client, secure_client_headers, is_activ
     assert mock_plugin["id"] == "mock_plugin"
     assert len(mock_plugin["local_info"]["hooks"]) == 3
     assert len(mock_plugin["local_info"]["tools"]) == 2
-    assert len(mock_plugin["local_info"]["forms"]) == 1
+    assert "forms" not in mock_plugin["local_info"]
     assert len(mock_plugin["local_info"]["endpoints"]) == 8
 
 

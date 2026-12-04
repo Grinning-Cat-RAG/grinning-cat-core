@@ -36,7 +36,7 @@ class MadHatter:
         self._skip_folders = ["__pycache__", "lost+found"]
 
         self.plugins: Dict[str, Plugin] = {}
-        # a unified registry for all procedures (local tools, forms, remote clients)
+        # a unified registry for all procedures (local tools, remote MCP clients)
         self.procedures_registry: Dict[str, CatProcedure] = {}
         # dict of active plugins hooks (hook_name -> [CatHook, CatHook, ...])
         self.hooks: Dict[str, List[CatHook]] = {}
@@ -292,7 +292,7 @@ class MadHatter:
             if not plugin:
                 continue
 
-            # Load local tools, forms and mcp clients as procedures
+            # Load local tools and MCP clients as procedures
             self.procedures_registry |= {p.name: p for p in plugin.procedures}
             self.endpoints += plugin.endpoints
 

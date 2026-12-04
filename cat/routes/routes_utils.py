@@ -132,7 +132,6 @@ def create_plugin_manifest(
         "active": (plugin.id in active_plugins),  # pass along if plugin is active or not
         "hooks": [{"name": hook.name, "priority": hook.priority} for hook in plugin.hooks],
         "tools": [{"name": tool.name} for tool in plugin.tools],
-        "forms": [{"name": form.name} for form in plugin.forms],
         "mcp_clients": [{"name": mcp_client.name} for mcp_client in plugin.mcp_clients],
         "endpoints": [{"name": endpoint.name, "tags": endpoint.tags} for endpoint in plugin.endpoints],
     }

@@ -4,7 +4,6 @@ from inspect import isfunction
 from pathlib import Path
 
 from cat.db.database import DEFAULT_SYSTEM_KEY
-from cat.looking_glass.mad_hatter.decorators.experimental.form import CatForm
 from cat.looking_glass.mad_hatter.decorators.experimental.mcp_client import CatMcpClient
 from cat.looking_glass.mad_hatter.decorators.hook import CatHook
 from cat.looking_glass.mad_hatter.decorators.tool import CatTool
@@ -131,10 +130,9 @@ async def test_activate_plugin(plugin):
     assert "mock tool example 1" in tool.examples
     assert "mock tool example 2" in tool.examples
 
-    # forms
-    assert len(plugin.forms) == 1
-    form = plugin.forms[0]
-    assert isinstance(form, CatForm)
+    # conversational forms are no longer a kind of procedure
+    assert not hasattr(plugin, "forms")
+    assert len(plugin.procedures) == 3
 
     # mcp_clients
     assert len(plugin.mcp_clients) == 1

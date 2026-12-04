@@ -76,7 +76,7 @@ class NotifierService:
 
         Examples
         --------
-        Send a chat message during conversation from a hook, tool or form
+        Send a chat message during conversation from a hook or tool
         >> cat.send_chat_message("Hello, dear!")
         Using a `CatMessage` object
         >> message = CatMessage(text="Hello, dear!", user_id=cat.user.id)

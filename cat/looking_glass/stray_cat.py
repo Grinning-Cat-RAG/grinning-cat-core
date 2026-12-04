@@ -29,8 +29,8 @@ class StrayCat(BotMixin, NonCopyableMixin):
     You will be interacting with an instance of this class directly from within your plugins:
 
      - in `@hook` and `@endpoint` decorated functions will be passed as argument `cat` or `stray`;
-     - in `@form` decorated classes you can access it via `self.cat`;
-     - since `@tool` decorated functions are orchestrated by the Cat's agent, you cannot access it.
+     - in `@tool` decorated functions declaring a `cat` argument, it is passed as `cat` (it is not part of the tool's
+       input schema, so the LLM never fills it).
 
     Attributes
     ----------
@@ -142,7 +142,7 @@ class StrayCat(BotMixin, NonCopyableMixin):
         """
         memories = await self._context_retriever.run(collection=VectorMemoryType.PROCEDURAL, params=config)
 
-        # these are procedures from embeddings, i.e., only from CatTool or CatForm instances
+        # these are procedures from embeddings, i.e., only from CatTool or CatMcpClient instances
         tools = []
         for m in memories:
             try:
