@@ -23,53 +23,79 @@
       "maxItems": 20,
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "required": [
-          "id",
-          "title",
-          "destination",
-          "module",
-          "permission"
+          "destination"
         ],
         "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-          },
-          "title": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 120
-          },
-          "icon": {
-            "type": "string",
-            "maxLength": 16
-          },
           "destination": {
-            "enum": [
-              "admin_system",
-              "admin_agent"
-            ]
-          },
-          "module": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 512,
-            "pattern": "^(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+\\.py$"
-          },
-          "permission": {
-            "$ref": "#/$defs/permission"
-          },
-          "order": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 100000
+            "minLength": 1
           }
-        }
+        },
+        "if": {
+          "properties": {
+            "destination": {
+              "enum": [
+                "admin_system",
+                "admin_agent"
+              ]
+            }
+          }
+        },
+        "then": {
+          "$ref": "#/$defs/admin_component"
+        },
+        "description": "An ADMIN component (validated here) or a component of another host (its rules are defined by that host)."
       }
     }
   },
   "$defs": {
+    "admin_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "destination",
+        "module",
+        "permission"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "icon": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "destination": {
+          "enum": [
+            "admin_system",
+            "admin_agent"
+          ]
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+\\.py$"
+        },
+        "permission": {
+          "$ref": "#/$defs/permission"
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      }
+    },
     "permission": {
       "type": "object",
       "additionalProperties": false,

@@ -41,7 +41,9 @@ The manifest is a JSON object with exactly three top-level keys:
 - `components` MUST be a single array. Each component has exactly ONE
   `destination`.
 
-`additionalProperties` is `false` at every level: unknown keys are rejected.
+`additionalProperties` is `false` at every level of the manifest and of the
+ADMIN components: unknown keys are rejected. The components of other hosts are
+the exception, see [Destinations](#destinations).
 
 ### Canonical example
 
@@ -63,12 +65,19 @@ The same content lives in `examples/ui.json`.
 
 ## Destinations
 
-`destination` is a closed enum with exactly two values.
+The ADMIN renders two destinations:
 
 | `destination` | Visible when |
 | --- | --- |
 | `admin_system` | selected agent == `system` AND plugin active for `system` AND `has_access(permission)` |
 | `admin_agent` | selected agent != `system` AND plugin active for that agent AND `has_access(permission)` |
+
+A manifest MAY also declare components for other hosts (other applications
+built on the core) in the same `components` array. A component whose
+`destination` is a string other than the two above belongs to that host: the
+ADMIN skips it without validating it, and its keys and rules are defined by
+the host that renders it. The limit of 20 components applies to the whole
+manifest.
 
 ## Component fields
 
@@ -140,8 +149,8 @@ JavaScript is not supported: only JSON and YAML are recognized.
 - Manifest `ui.json` MUST be at most 64 KiB.
 - An ADMIN module MUST be at most 512 KiB.
 - A plugin MUST declare at most 20 components.
-- Duplicate `plugin_id` or duplicate component `id` causes the plugin to be
-  rejected.
+- Duplicate `plugin_id`, or a duplicate `id` among the ADMIN components, causes
+  the plugin to be rejected.
 
 ## Runtime contract
 
