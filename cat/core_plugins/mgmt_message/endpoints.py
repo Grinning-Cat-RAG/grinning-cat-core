@@ -69,7 +69,7 @@ async def get_global_message(request: Request) -> dict[str, Any]:
     Returns the 4-field settings dict stored on the system agent's plugin key
     (``system:plugins:mgmt_message``), the same storage every other system
     plugin uses. No authentication is required so that external consumers
-    (e.g. the RITA widget) can show the global banner without holding
+    (e.g. an embedded chat widget) can show the global banner without holding
     SYSTEM/admin credentials.
 
     Example: ``{"management_message": "", "management_active": false,

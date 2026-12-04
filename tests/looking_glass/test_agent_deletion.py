@@ -430,7 +430,7 @@ async def test_teardown_isolates_a_failing_source(unique_agent_id, monkeypatch):
 async def test_destroy_hook_sees_only_the_marker_after_the_wipe(unique_agent_id, monkeypatch):
     """At hook time the namespace is already wiped, so a plugin cannot half-delete.
 
-    Mirrors EffING's ``clear_agent``: delete the marker, then re-store it. If
+    Mirrors an ingestion plugin's cleanup: delete the marker, then re-store it. If
     the hook fired before the wipe that would lose the marker while the master
     key/settings/conversations still existed; firing it after the wipe makes
     the delete/re-store harmless and the teardown still ends clean.
@@ -441,7 +441,7 @@ async def test_destroy_hook_sees_only_the_marker_after_the_wipe(unique_agent_id,
     fake = _FakeCat(agent_id, sources=[])
     observed_at_hook = []
 
-    async def simulate_efficient_ingestion(name, *args, caller=None):
+    async def simulate_ingestion_plugin(name, *args, caller=None):
         if name == "after_cheshire_cat_destroy":
             observed_at_hook.append(await crud.scan_keys(prefix))
             # Plugin handler does destroy("agents:<id>:ingestion:*") then re-stores.
@@ -449,7 +449,7 @@ async def test_destroy_hook_sees_only_the_marker_after_the_wipe(unique_agent_id,
             await set_delete_marker(agent_id)
         fake.log.append(f"hook:{name}:{args[0] if args else None}")
 
-    monkeypatch.setattr(fake.plugin_manager, "execute_hook", simulate_efficient_ingestion)
+    monkeypatch.setattr(fake.plugin_manager, "execute_hook", simulate_ingestion_plugin)
 
     try:
         await set_delete_marker(agent_id)
