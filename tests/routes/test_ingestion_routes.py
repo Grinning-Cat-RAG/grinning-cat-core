@@ -392,14 +392,18 @@ async def test_reingesting_a_source_without_state_gives_it_one(cheshire_cat, fil
     assert row["status"] == "completed" and row["type"] == "file"
 
 
-async def test_reingesting_a_file_not_kept_touches_nothing(cheshire_cat, files):
+async def test_reingesting_a_file_not_kept_leaves_it_visible_as_an_error(cheshire_cat, files):
+    # New contract (was "touches nothing"): a lost file must stay visible to the user as an ingestion error, so the
+    # reingest leaves the row in `error` with the upload-again message instead of hiding it.
     await ingest(cheshire_cat, store_file=False)
-    before = await crud_ingestions.get_status(cheshire_cat.agent_key, None, "story.txt")
 
     with pytest.raises(SourceNotKept):
         await cheshire_cat.rabbit_hole.reingest_source(cheshire_cat, "story.txt")
 
-    assert await crud_ingestions.get_status(cheshire_cat.agent_key, None, "story.txt") == before
+    row = await crud_ingestions.get_status(cheshire_cat.agent_key, None, "story.txt")
+    assert (row["status"], row["phase"], row["error"], row["type"]) == (
+        "error", None, "File lost, please upload it again", "file",
+    )
 
 
 async def test_reingesting_a_url_downloads_it_again_when_not_kept(cheshire_cat, files, monkeypatch):

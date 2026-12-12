@@ -534,8 +534,10 @@ class RabbitHole:
         the bytes kept for it (a URL may be downloaded again). A source ingested before the states existed gets its
         state. Public API, for the maintenance scripts.
 
-        It waits for a worker holding the source. ``SourceNotKept`` when the bytes of the file were not kept: nothing is
-        touched. Returns the row of the source, or None when it is gone (or was being deleted: the deletion completes)."""
+        It waits for a worker holding the source. ``SourceNotKept`` when the bytes of the file were not kept: the row is
+        left ``error`` with a message asking to upload the file again (created if missing), so the loss stays visible in
+        the ingestion list, and nothing else is touched. Returns the row of the source, or None when it is gone (or was
+        being deleted: the deletion completes)."""
         rabbit_hole = copy.copy(self)
         await rabbit_hole.setup(cat)
         ccat = rabbit_hole.cat
@@ -546,6 +548,16 @@ class RabbitHole:
             async with engine.source_lock(source):
                 kept = await asyncio.to_thread(chunks.read_source_bytes, ccat.file_manager, ccat.agent_key, chat_id, name)
                 if kept is None and source.type == "file":
+                    # The bytes are gone: keep the loss visible as an ingestion error instead of leaving a stale or
+                    # missing row (the user must upload the file again). A URL without kept bytes is downloaded again.
+                    if await crud_ingestions.get_status(ccat.agent_key, chat_id, name) is None:
+                        await crud_ingestions.create_status(
+                            ccat.agent_key, chat_id, name, type_="file", metadata={}, content_type=None,
+                        )
+                    await crud_ingestions.update_status(
+                        ccat.agent_key, chat_id, name,
+                        status=IngestionStatus.ERROR, phase=None, error="File lost, please upload it again",
+                    )
                     raise SourceNotKept(name)
                 row = await crud_ingestions.get_status(ccat.agent_key, chat_id, name)
                 if row is not None and row["status"] == IngestionStatus.DELETING.value:
