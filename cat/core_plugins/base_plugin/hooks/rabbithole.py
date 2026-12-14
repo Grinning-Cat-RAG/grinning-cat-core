@@ -5,7 +5,7 @@ Here is a collection of methods to hook into the RabbitHole execution pipeline.
 These hooks allow to intercept the uploaded documents at different places before they are saved into memory.
 
 """
-from typing import Dict, List
+from typing import TYPE_CHECKING, Dict, List
 from langchain_core.documents import Document
 
 from cat import PointStruct, hook
@@ -17,6 +17,10 @@ from cat.core_plugins.base_plugin.parsers import (
     TableParser,
     TextParser,
 )
+
+if TYPE_CHECKING:
+    from cat.rabbit_hole.diagnosis import Finding
+    from cat.rabbit_hole.phases import IngestionSource
 
 
 @hook(priority=999)
@@ -184,3 +188,19 @@ async def rabbithole_deletes_source_images(source: str, chat_id: str | None, cat
     extracted in that phase, so its delete owns them. With no plugin the no-op touches nothing.
     """
     return None
+
+
+@hook(priority=0)
+async def rabbithole_diagnoses_ingestion(
+    findings: List["Finding"],
+    source: "IngestionSource",
+    phase_id: str,
+    cat,
+) -> List["Finding"]:
+    """Hook to add diagnostic findings for artifacts produced outside the ingestion phases.
+
+    Fired by the core phases during a doctor run for non-phase producers (e.g. the multimodal image findings),
+    with the findings collected so far as the chain carrier. Optional and no-op by default: with no plugin the
+    carrier is returned unchanged.
+    """
+    return findings
