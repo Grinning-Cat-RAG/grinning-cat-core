@@ -1116,6 +1116,7 @@ _THRESHOLD_ENV = [
     ("CAT_DOCTOR_OVERLAP_TOLERANCE", "DOCTOR_OVERLAP_TOLERANCE", "0.25", 0.25),
     ("CAT_DOCTOR_LEXICAL_DIVERSITY_MIN", "DOCTOR_LEXICAL_DIVERSITY_MIN", "0.5", 0.5),
     ("CAT_DOCTOR_NON_TEXT_RATIO_MAX", "DOCTOR_NON_TEXT_RATIO_MAX", "0.5", 0.5),
+    ("CAT_DOCTOR_DUP_VECTOR_RATIO", "DOCTOR_DUP_VECTOR_RATIO", "0.75", 0.75),
 ]
 
 
@@ -1209,3 +1210,308 @@ async def test_non_text_ratio_max_env_override_suppresses_non_text_ratio(monkeyp
         diagnosis = await _diagnose(cat)
 
     assert "content.non_text_ratio" not in _codes(diagnosis)
+
+
+# --- extended embedding and collection diagnostics (v1.1) -------------------------------------------------------
+
+class FakeCollectionProbeHandler(FakeVectorHandler):
+    """A vector store exposing the optional read-only ``diagnose_collection`` probe.
+
+    ``create_collection`` and ``delete_collection`` record and fail if called, proving the diagnosis never writes."""
+
+    def __init__(self, points=(), probe_result=None, probe_error=None, distance=None):
+        super().__init__(points=points)
+        self.probe_result = probe_result
+        self.probe_error = probe_error
+        self.probe_calls = []
+        self.create_calls = []
+        self.delete_calls = []
+        if distance is not None:
+            self.Distance = distance
+
+    async def diagnose_collection(self, collection_name):
+        self.probe_calls.append(collection_name)
+        if self.probe_error is not None:
+            raise self.probe_error
+        return self.probe_result
+
+    async def create_collection(self, *args, **kwargs):
+        self.create_calls.append((args, kwargs))
+        raise AssertionError("diagnostics must never create a collection")
+
+    async def delete_collection(self, *args, **kwargs):
+        self.delete_calls.append((args, kwargs))
+        raise AssertionError("diagnostics must never delete a collection")
+
+
+def _clean_points():
+    return [_point("p1", _vector(value=0.1)), _point("p2", _vector(value=0.2))]
+
+
+def _hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _point_with_hash(point_id, vector, data):
+    return _point(point_id, vector, metadata={"source": SOURCE.name, "hash": _hash(data)})
+
+
+async def test_mixed_dimensions_are_reported(monkeypatch):
+    handler = FakeVectorHandler(points=[
+        _point("p1", _vector(value=0.1)),
+        _point("p2", _vector(value=0.2)),
+        _point("p3", _vector(2367, value=0.3)),
+    ])
+    cat = _embedding_cat(docs=[_doc("first"), _doc("second"), _doc("third")], handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    finding = _assert_finding(diagnosis, "embedding.mixed_dimensions", "error")
+    assert (finding.count, finding.expected) == (1, 3)
+    assert "1024" in finding.detail and "2367" in finding.detail
+
+
+async def test_mixed_dimensions_are_absent_for_uniform_vectors(monkeypatch):
+    handler = FakeVectorHandler(points=[
+        _point("p1", _vector(value=0.1)),
+        _point("p2", _vector(value=0.2)),
+        _point("p3", _vector(value=0.3)),
+    ])
+    cat = _embedding_cat(docs=[_doc("first"), _doc("second"), _doc("third")], handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert "embedding.mixed_dimensions" not in _codes(diagnosis)
+
+
+async def test_duplicate_vectors_are_reported(monkeypatch):
+    handler = FakeVectorHandler(points=[
+        _point("p1", _vector(value=0.1)),
+        _point("p2", _vector(value=0.1)),
+    ])
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    finding = _assert_finding(diagnosis, "embedding.duplicate_vectors", "warning")
+    assert (finding.count, finding.expected) == (2, 2)
+
+
+async def test_duplicate_vectors_are_absent_for_distinct_vectors(monkeypatch):
+    handler = FakeVectorHandler(points=_clean_points())
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert "embedding.duplicate_vectors" not in _codes(diagnosis)
+
+
+async def test_duplicate_vectors_are_absent_at_the_ratio_threshold(monkeypatch):
+    handler = FakeVectorHandler(points=[
+        _point("p1", _vector(value=0.1)),
+        _point("p2", _vector(value=0.1)),
+        _point("p3", _vector(value=0.2)),
+        _point("p4", _vector(value=0.3)),
+    ])
+    cat = _embedding_cat(docs=[_doc(f"chunk {i}") for i in range(4)], handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert "embedding.duplicate_vectors" not in _codes(diagnosis)
+
+
+async def test_duplicate_vector_ratio_env_override_suppresses_duplicate_vectors(monkeypatch):
+    handler = FakeVectorHandler(points=[
+        _point("p1", _vector(value=0.1)),
+        _point("p2", _vector(value=0.1)),
+    ])
+    cat = _embedding_cat(handler=handler)
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_DUP_VECTOR_RATIO=1.0):
+        diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert "embedding.duplicate_vectors" not in _codes(diagnosis)
+
+
+async def test_stale_points_are_reported(monkeypatch):
+    handler = FakeVectorHandler(points=[
+        _point_with_hash("p1", _vector(value=0.1), b"source bytes"),
+        _point_with_hash("p2", _vector(value=0.2), b"other bytes"),
+    ])
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    finding = _assert_finding(diagnosis, "embedding.stale_points", "error")
+    assert (finding.count, finding.expected) == (1, 2)
+
+
+async def test_stale_points_are_absent_when_hashes_match(monkeypatch):
+    handler = FakeVectorHandler(points=[
+        _point_with_hash("p1", _vector(value=0.1), b"source bytes"),
+        _point_with_hash("p2", _vector(value=0.2), b"source bytes"),
+    ])
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert "embedding.stale_points" not in _codes(diagnosis)
+
+
+async def test_stale_points_are_skipped_when_docs_carry_no_hash(monkeypatch):
+    docs = [
+        _doc("first chunk", metadata={"source": SOURCE.name}),
+        _doc("second chunk", metadata={"source": SOURCE.name}),
+    ]
+    handler = FakeVectorHandler(points=[
+        _point_with_hash("p1", _vector(value=0.1), b"other bytes"),
+        _point_with_hash("p2", _vector(value=0.2), b"other bytes"),
+    ])
+    cat = _embedding_cat(docs=docs, handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert "embedding.stale_points" not in _codes(diagnosis)
+
+
+async def test_stale_points_are_skipped_for_points_without_a_hash(monkeypatch):
+    handler = FakeVectorHandler(points=_clean_points())
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert "embedding.stale_points" not in _codes(diagnosis)
+
+
+async def test_absent_collection_probe_yields_no_collection_finding(monkeypatch):
+    handler = FakeVectorHandler(points=_clean_points())
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert not hasattr(handler, "diagnose_collection")
+    assert "embedding.collection_dim_mismatch" not in _codes(diagnosis)
+    assert "embedding.collection_metric" not in _codes(diagnosis)
+    assert diagnosis.status == "ok"
+
+
+async def test_matching_collection_probe_yields_no_finding(monkeypatch):
+    handler = FakeCollectionProbeHandler(
+        points=_clean_points(),
+        probe_result={"points": 2, "dimensions": 1024, "distance": "Cosine", "status": "green"},
+    )
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert diagnosis.findings == ()
+    assert diagnosis.status == "ok"
+    assert handler.probe_calls == ["declarative"]
+    assert handler.create_calls == []
+    assert handler.delete_calls == []
+
+
+async def test_collection_dimension_mismatch_is_reported(monkeypatch):
+    handler = FakeCollectionProbeHandler(
+        points=_clean_points(),
+        probe_result={"points": 2, "dimensions": 2367, "distance": "Cosine", "status": "green"},
+    )
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    finding = _assert_finding(diagnosis, "embedding.collection_dim_mismatch", "error")
+    assert (finding.count, finding.expected) == (2367, 1024)
+    assert "embedding.collection_metric" not in _codes(diagnosis)
+    assert handler.probe_calls == ["declarative"]
+    assert handler.create_calls == []
+
+
+async def test_collection_metric_mismatch_is_reported(monkeypatch):
+    handler = FakeCollectionProbeHandler(
+        points=_clean_points(),
+        probe_result={"points": 2, "dimensions": 1024, "distance": "Dot", "status": "green"},
+    )
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    finding = _assert_finding(diagnosis, "embedding.collection_metric", "warning")
+    assert "Dot" in finding.detail and "Cosine" in finding.detail
+    assert "embedding.collection_dim_mismatch" not in _codes(diagnosis)
+    assert handler.create_calls == []
+
+
+async def test_collection_probe_accepts_enum_distance(monkeypatch):
+    distance = SimpleNamespace(COSINE=SimpleNamespace(value="Cosine"), DOT=SimpleNamespace(value="Dot"))
+    handler = FakeCollectionProbeHandler(
+        points=_clean_points(),
+        probe_result={"points": 2, "dimensions": 1024, "distance": SimpleNamespace(value="Cosine")},
+        distance=distance,
+    )
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert diagnosis.findings == ()
+    assert diagnosis.status == "ok"
+
+
+async def test_collection_probe_reports_an_enum_distance_mismatch(monkeypatch):
+    distance = SimpleNamespace(COSINE=SimpleNamespace(value="Cosine"), DOT=SimpleNamespace(value="Dot"))
+    handler = FakeCollectionProbeHandler(
+        points=_clean_points(),
+        probe_result={"points": 2, "dimensions": 1024, "distance": SimpleNamespace(value="Dot")},
+        distance=distance,
+    )
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    finding = _assert_finding(diagnosis, "embedding.collection_metric", "warning")
+    assert "Dot" in finding.detail and "Cosine" in finding.detail
+
+
+async def test_missing_collection_probe_yields_no_finding(monkeypatch):
+    handler = FakeCollectionProbeHandler(points=_clean_points(), probe_result=None)
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert diagnosis.findings == ()
+    assert diagnosis.status == "ok"
+    assert handler.probe_calls == ["declarative"]
+    assert handler.create_calls == []
+    assert handler.delete_calls == []
+
+
+async def test_raising_collection_probe_is_reported_as_store_unavailable(monkeypatch):
+    handler = FakeCollectionProbeHandler(
+        points=_clean_points(),
+        probe_error=RuntimeError("collection probe down"),
+    )
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert diagnosis.status == "findings"
+    finding = _assert_finding(diagnosis, "embedding.store_unavailable", "error")
+    assert "collection probe down" in finding.detail
+    assert handler.probe_calls == ["declarative"]
+    assert handler.create_calls == []
+    assert handler.delete_calls == []
+
+
+async def test_collection_probe_never_creates_a_collection(monkeypatch):
+    handler = FakeCollectionProbeHandler(
+        points=_clean_points(),
+        probe_result={"points": 2, "dimensions": 2367, "distance": "Dot", "status": "green"},
+    )
+    cat = _embedding_cat(handler=handler)
+
+    diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert {"embedding.collection_dim_mismatch", "embedding.collection_metric"} <= _codes(diagnosis)
+    assert handler.probe_calls == ["declarative"]
+    assert handler.create_calls == []
+    assert handler.delete_calls == []
