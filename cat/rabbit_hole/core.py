@@ -19,8 +19,16 @@ from langchain_core.documents.base import Blob, Document
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds.ingestions import IngestionStatus
 from cat.rabbit_hole import chunks, engine
-from cat.rabbit_hole.phases import PHASE_EMBEDDING, IngestionSource, PhaseGraphError, PhaseResult
-from cat.rabbit_hole.split import embedder_token_budget, split_oversized
+from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis
+from cat.rabbit_hole.phases import (
+    PHASE_EMBEDDING,
+    PHASE_PARSING_CHUNKING,
+    IngestionSource,
+    PhaseGraphError,
+    PhaseResult,
+    run_diagnosis_hook,
+)
+from cat.rabbit_hole.split import default_tokenizer, embedder_token_budget, split_oversized
 from cat.services.factory.embedder import embedding_size
 from cat.core_plugins.base_plugin.parsers import MimeTypeBasedParser
 from cat.env import get_env_bool, get_env_int
@@ -118,6 +126,17 @@ def _strip_image_payload(docs) -> None:
     for doc in docs:
         if isinstance(getattr(doc, "metadata", None), dict):
             walk(doc.metadata)
+
+
+def _has_image_payload(value: Any) -> bool:
+    """Whether ``value`` contains an ``image_base64`` key at any depth (dicts and lists)."""
+    if isinstance(value, dict):
+        if "image_base64" in value:
+            return True
+        return any(_has_image_payload(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_image_payload(item) for item in value)
+    return False
 
 
 #: Seconds an HTTP deletion waits for an ingestion of the same source to end, before answering 409 (retry later)
@@ -755,6 +774,149 @@ class RabbitHole:
         # even when the embedding points that name them were already purged (a reindex from a phase).
         await self.cat.plugin_manager.execute_hook(
             "rabbithole_deletes_source_images", source.name, source.chat_id, caller=self._resolve_caller(False),
+        )
+
+    async def diagnose_parsing_chunking(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the artifacts of the ``parsing_chunking`` phase for a source (read-only).
+
+        Reads the stored chunks, the source bytes and the extracted images without calling ``read_chunks`` or writing
+        anything; fires the diagnostic hook for non-phase producers and returns the findings."""
+        file_manager = cat.file_manager
+        folder = chunks.owner_folder(source.agent_id, source.chat_id)
+        sha = chunks.source_id(source.name)
+        findings: List[Finding] = []
+
+        source_bytes = await asyncio.to_thread(
+            chunks.read_source_bytes, file_manager, source.agent_id, source.chat_id, source.name,
+        )
+        if source_bytes is None:
+            findings.append(Finding(
+                code="parsing.bytes_missing", severity="error",
+                detail=f"The bytes of the source {source.name} are missing",
+            ))
+        elif len(source_bytes) == 0:
+            findings.append(Finding(
+                code="parsing.source_empty", severity="error",
+                detail=f"The stored bytes of the source {source.name} are empty",
+            ))
+
+        raw = await asyncio.to_thread(
+            file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.json"), folder,
+        )
+        if raw is None:
+            findings.append(Finding(
+                code="parsing.chunks_missing", severity="error",
+                detail=f"No chunks stored for the source {source.name}",
+            ))
+            findings = await run_diagnosis_hook(cat, PHASE_PARSING_CHUNKING, source, findings)
+            return PhaseDiagnosis(
+                phase_id=PHASE_PARSING_CHUNKING,
+                status="ok" if not findings else "findings",
+                findings=tuple(findings),
+            )
+
+        payload = json.loads(raw)
+        docs = payload.get("docs") or []
+        images = payload.get("images") or []
+
+        if not docs:
+            findings.append(Finding(
+                code="parsing.no_documents", severity="error",
+                detail=f"No documents stored for the source {source.name}",
+            ))
+        else:
+            empty = sum(1 for doc in docs if not str(doc.get("page_content") or "").strip())
+            if empty:
+                findings.append(Finding(
+                    code="parsing.empty_chunks",
+                    severity="error" if empty == len(docs) else "warning",
+                    detail=f"{empty} of {len(docs)} chunks are empty for the source {source.name}",
+                    count=empty, expected=len(docs),
+                ))
+
+            embedder = await cat.lizard.embedder()
+            budget = getattr(embedder, "max_input_tokens", None)
+            if budget is None and get_env_bool("CAT_INGESTION_SPLIT_OVERSIZED"):
+                budget = embedder_token_budget()
+            if budget is not None:
+                tokenizer = getattr(embedder, "_estimate_tokens", None) or default_tokenizer
+                oversized = sum(
+                    1 for doc in docs
+                    if tokenizer(str(doc.get("page_content") or "")) > budget
+                )
+                if oversized:
+                    findings.append(Finding(
+                        code="parsing.chunk_oversized", severity="warning",
+                        detail=f"{oversized} chunks exceed the token budget {budget} for the source {source.name}",
+                        count=oversized, expected=budget,
+                    ))
+
+            missing_metadata = sum(
+                1 for doc in docs
+                if not (doc.get("metadata") or {}).get("source")
+                or not (doc.get("metadata") or {}).get("hash")
+            )
+            if missing_metadata:
+                findings.append(Finding(
+                    code="parsing.metadata_missing", severity="error",
+                    detail=f"{missing_metadata} chunks lack source or hash metadata for the source {source.name}",
+                    count=missing_metadata, expected=len(docs),
+                ))
+
+            leaked = sum(1 for doc in docs if _has_image_payload(doc.get("metadata")))
+            if leaked:
+                findings.append(Finding(
+                    code="parsing.image_payload_leak", severity="error",
+                    detail=f"{leaked} chunks carry image_base64 in their metadata for the source {source.name}",
+                    count=leaked,
+                ))
+
+            stored_hash = next(
+                (
+                    (doc.get("metadata") or {}).get("hash")
+                    for doc in docs
+                    if (doc.get("metadata") or {}).get("hash")
+                ),
+                None,
+            )
+            if source_bytes is not None and stored_hash:
+                actual_hash = hashlib.sha256(source_bytes).hexdigest()
+                if actual_hash != stored_hash:
+                    findings.append(Finding(
+                        code="parsing.hash_drift", severity="warning",
+                        detail=f"The stored hash of the source {source.name} does not match its bytes",
+                    ))
+
+        stored_images = await asyncio.to_thread(chunks._stored, file_manager, folder, source.name)
+        if len(images) != len(stored_images):
+            findings.append(Finding(
+                code="parsing.image_count_mismatch", severity="error",
+                detail=(
+                    f"The source {source.name} references {len(images)} images but "
+                    f"{len(stored_images)} image files are stored"
+                ),
+                count=len(images), expected=len(stored_images),
+            ))
+
+        missing_images = 0
+        for index in range(len(images)):
+            data = await asyncio.to_thread(
+                file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.img{index}"), folder,
+            )
+            if data is None:
+                missing_images += 1
+        if missing_images:
+            findings.append(Finding(
+                code="parsing.image_file_missing", severity="error",
+                detail=f"{missing_images} referenced image files are missing for the source {source.name}",
+                count=missing_images, expected=len(images),
+            ))
+
+        findings = await run_diagnosis_hook(cat, PHASE_PARSING_CHUNKING, source, findings)
+        return PhaseDiagnosis(
+            phase_id=PHASE_PARSING_CHUNKING,
+            status="ok" if not findings else "findings",
+            findings=tuple(findings),
         )
 
     async def run_embedding(self, source: IngestionSource, cat) -> PhaseResult:

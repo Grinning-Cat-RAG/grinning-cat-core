@@ -198,6 +198,13 @@ class ParsingChunkingPhase(IngestionPhase):
     async def delete(self, source: IngestionSource, cat) -> None:
         await self.rabbit_hole.delete_parsing_chunking(source, cat)
 
+    async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the stored chunks, source bytes and extracted images of the source (read-only)."""
+        try:
+            return await self.rabbit_hole.diagnose_parsing_chunking(source, cat)
+        except Exception as e:  # noqa: BLE001 - the orchestrator reports a crashed phase
+            return PhaseDiagnosis(phase_id=self.id, status="failed", reason=str(e))
+
 
 class EmbeddingPhase(IngestionPhase):
     id = PHASE_EMBEDDING
