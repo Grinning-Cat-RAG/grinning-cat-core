@@ -7,6 +7,7 @@ has no live worker, and can be taken over. The diary of a phase is written only 
 import asyncio
 import contextlib
 import contextvars
+import json
 import os
 import socket
 import time
@@ -32,6 +33,8 @@ from cat.rabbit_hole.phases import (
     ParsingChunkingPhase,
     PhaseGraphError,
     PhaseResult,
+    ReuseDonor,
+    ReuseStale,
     compute_tags,
     execution_order,
 )
@@ -43,6 +46,15 @@ OWNER = {"pod": os.environ.get("HOSTNAME") or socket.gethostname(), "boot": BOOT
 STATE_COMPLETE = "complete"
 STATE_ERROR = "error"
 STATE_SKIPPED = "skipped"
+
+#: Where each phase records, under its reuse key, the source whose artifacts another source can copy. Scoped by phase
+#: id, so a deletion forgets the entries of one phase at a time. The entry carries the donor's agent/chat/source.
+REUSE_DONOR_PREFIX = "ingestion:reuse_donor:"
+REUSE_DONOR_TTL_SECONDS = 90 * 24 * 60 * 60
+
+
+def donor_key(phase: IngestionPhase, reuse_key: str) -> str:
+    return f"{REUSE_DONOR_PREFIX}{phase.id}:{reuse_key}"
 
 
 class IngestionCanceled(Exception):
@@ -190,6 +202,112 @@ async def _run_phase(phase: IngestionPhase, source: IngestionSource, cat) -> Pha
         await asyncio.sleep(retry_after)
 
 
+async def _read_donor(key: str) -> ReuseDonor | None:
+    """The donor recorded for a reuse key, or None (a lookup failure never fails the phase)."""
+    try:
+        raw = await get_async_db().get(key)
+    except Exception as e:  # noqa: BLE001 - the dedup is an optimization, never a reason to fail
+        log.warning(f"Reuse-donor lookup failed ({key}): {e}")
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("agent") or not data.get("source"):
+        return None
+    return ReuseDonor(data["agent"], data.get("chat_id"), data["source"])
+
+
+async def _register_donor(key: str, source: IngestionSource) -> None:
+    """Record the source as the donor of its artifacts under the reuse key (best-effort: a failure is only logged)."""
+    value = json.dumps({"agent": source.agent_id, "chat_id": source.chat_id, "source": source.name})
+    try:
+        await get_async_db().set(key, value, ex=REUSE_DONOR_TTL_SECONDS)
+    except Exception as e:  # noqa: BLE001 - the phase already succeeded
+        log.warning(f"Agent id: {source.agent_id}. Cannot record the reuse donor for {source.name}: {e}")
+
+
+async def _delete_donor(key: str) -> None:
+    try:
+        await get_async_db().delete(key)
+    except Exception as e:  # noqa: BLE001 - best-effort cleanup
+        log.warning(f"Cannot remove the reuse donor ({key}): {e}")
+
+
+def _same_source(donor: ReuseDonor, source: IngestionSource) -> bool:
+    return donor.agent_id == source.agent_id and donor.chat_id == source.chat_id and donor.name == source.name
+
+
+async def forget_phase_donors(phase: IngestionPhase, source: IngestionSource) -> None:
+    """Remove the donor entries of a deleted source for a phase (best-effort: a stale entry self-heals on lookup)."""
+    try:
+        db = get_async_db()
+        async for key in db.scan_iter(f"{REUSE_DONOR_PREFIX}{phase.id}:*"):
+            raw = await db.get(key)
+            if not raw:
+                continue
+            try:
+                donor = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if (
+                donor.get("agent") == source.agent_id
+                and donor.get("chat_id") == source.chat_id
+                and donor.get("source") == source.name
+            ):
+                await db.delete(key)
+    except Exception as e:  # noqa: BLE001 - a leftover entry is dropped on its next lookup
+        log.warning(f"Agent id: {source.agent_id}. Cannot clean the reuse donors of {source.name}: {e}")
+
+
+async def _reuse_key_for(phase, source, cat, reuse_keys: Dict[str, str | None], by_id: Dict[str, IngestionPhase]) -> str | None:
+    """The reuse key of a phase, folding in the keys of its dependencies (memoized in ``reuse_keys``)."""
+    if phase.id in reuse_keys:
+        return reuse_keys[phase.id]
+    upstream: Dict[str, str] = {}
+    for dep in phase.depends_on:
+        dep_phase = by_id.get(dep)
+        if dep_phase is None:
+            continue
+        dep_key = await _reuse_key_for(dep_phase, source, cat, reuse_keys, by_id)
+        if dep_key:
+            upstream[dep] = dep_key
+    phase.upstream_reuse_keys = upstream
+    reuse_keys[phase.id] = await phase.reuse_key(source, cat)
+    return reuse_keys[phase.id]
+
+
+async def run_phase(phase: IngestionPhase, source: IngestionSource, cat, reuse_keys=None, by_id=None) -> PhaseResult:
+    """Run a phase, copying another source's artifacts when it can; any dedup failure falls through to ``process``.
+
+    ``reuse_keys`` and ``by_id`` are the memo and the graph of phases of a run: shared across the phases, they let a
+    phase fold in the reuse keys of the phases it depends on. A phase with no ``reuse_key`` (the default) just runs."""
+    reuse_keys = {} if reuse_keys is None else reuse_keys
+    by_id = {phase.id: phase} if by_id is None else by_id
+    key = None
+    try:
+        key = await _reuse_key_for(phase, source, cat, reuse_keys, by_id)
+        if key:
+            entry = donor_key(phase, key)
+            donor = await _read_donor(entry)
+            if donor is not None and not _same_source(donor, source):
+                try:
+                    copied = await phase.copy(donor, source, cat)
+                except ReuseStale:
+                    await _delete_donor(entry)
+                    copied = None
+                if copied is not None:
+                    return copied
+    except Exception as e:  # noqa: BLE001 - the dedup is an optimization, never a failure of the phase
+        log.warning(f"Agent id: {source.agent_id}. {phase.id} reuse skipped for {source.name}: {e}")
+    result = await _run_phase(phase, source, cat)
+    if key and result.status == "done":
+        await _register_donor(donor_key(phase, key), source)
+    return result
+
+
 async def _stored_points(cat, source: IngestionSource) -> int | None:
     """The points stored for the source (``None`` when the store cannot be read: never force a re-processing on it)."""
     collection = str(VectorMemoryType.DECLARATIVE if source.chat_id is None else VectorMemoryType.EPISODIC)
@@ -294,6 +412,7 @@ async def run_phases(rabbit_hole, cat, source: IngestionSource, *, reindexing: b
         for phase in reversed(ordered):
             try:
                 await phase.delete(source, cat)
+                await forget_phase_donors(phase, source)
             except Exception as e:  # noqa: BLE001 - best effort, the agent is gone
                 log.warning(f"Cleanup of {phase.id} for {name} failed: {e}")
         raise
@@ -338,6 +457,8 @@ async def _run_ordered(ordered, tags, diary, ran, source, cat, write, record, *,
     await write(
         status=IngestionStatus.REINDEXING if reindexing else IngestionStatus.PROCESSING, owner=OWNER, error=None,
     )
+    by_id = {phase.id: phase for phase in ordered}
+    reuse_keys: Dict[str, str | None] = {}
     for phase in ordered:
         decision = _decide(phase, tags, diary, ran)
         if decision is None:
@@ -355,7 +476,7 @@ async def _run_ordered(ordered, tags, diary, ran, source, cat, write, record, *,
         if not applies:
             result = PhaseResult(status="skipped", reason=reason)
         else:
-            result = await _run_phase(phase, source, cat)
+            result = await run_phase(phase, source, cat, reuse_keys, by_id)
         state = {"done": STATE_COMPLETE, "skipped": STATE_SKIPPED}.get(result.status, STATE_ERROR)
         ran.add(phase.id)  # before recording: a cancellation while recording still cleans it up
         diary[phase.id] = _entry(state, tags[phase.id], result)
@@ -379,6 +500,7 @@ async def _delete_phase_artifacts(rabbit_hole, cat, source: IngestionSource, del
         if phase.id in deleted:
             continue
         await phase.delete(source, cat)  # a failure leaves the row deleting, resumable
+        await forget_phase_donors(phase, source)
         deleted.append(phase.id)
         if persist is not None:
             await persist(deleted)
@@ -419,6 +541,6 @@ async def delete_source(rabbit_hole, cat, source: IngestionSource) -> None:
 
 __all__ = [
     "BOOT_ID", "OWNER", "IngestionCanceled", "LockError", "LockLost", "agent_exists", "collect_phases",
-    "delete_source", "purge_source_artifacts",
+    "delete_source", "donor_key", "forget_phase_donors", "purge_source_artifacts", "run_phase",
     "heartbeat_seconds", "lock_timeout_seconds", "run_phases", "source_lock", "store_grounded_freshness",
 ]

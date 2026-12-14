@@ -1,0 +1,281 @@
+"""Content-hash dedup of the ingestion phases, per phase.
+
+When a source's bytes are identical to a source already processed with the same phase inputs, the phase copies the
+donor's artifacts instead of running its (expensive) body: ``parsing_chunking`` copies the chunks and images, ``embedding``
+copies the vector points. The reuse key of a phase folds in the keys of the phases it depends on, so a change of the
+chunker invalidates parsing (and embedding), and a change of the embedder invalidates only embedding.
+
+These are unit tests of ``engine.run_phase`` with a real ``LocalFileManager`` (the test one, under ``tests/data/storage``),
+a parser spy and a pass-through plugin manager, plus integration tests of the two built-in phases through a real
+``CheshireCat``. The donor index lives in Redis: the suite's dedicated test DB (``tests/conftest.py`` forces
+``CAT_REDIS_DB=1``), and every test cleans the keys it could touch.
+"""
+from io import BytesIO
+from types import SimpleNamespace
+from uuid import uuid4
+
+import hashlib
+import pytest
+from langchain_core.documents import Document
+
+from cat.core_plugins.base_plugin.file_managers.custom import LocalFileManager
+from cat.db.cruds import ingestions as crud_ingestions
+from cat.db.database import get_async_db
+from cat.looking_glass import CheshireCat
+from cat.rabbit_hole import RabbitHole, chunks, engine
+from cat.rabbit_hole import phases as phases_module
+from cat.rabbit_hole.phases import IngestionSource, ParsingChunkingPhase
+from cat.services.memory.models import VectorMemoryType
+
+BYTES = b"the same bytes, parsed once " * 60
+FILE_HASH = hashlib.sha256(BYTES).hexdigest()
+TEXT = b"the same bytes, embedded once " * 60
+
+
+class PassThroughPluginManager:
+    """The only hooks the built-in phases call: they return their value untouched."""
+
+    async def execute_hook(self, name, value, *args, caller=None):
+        return value
+
+
+class FakeCat:
+    def __init__(self, agent_key, file_manager):
+        self.agent_key = agent_key
+        self.file_manager = file_manager
+        self.plugin_manager = PassThroughPluginManager()
+
+    async def file_handlers(self):
+        return {}
+
+
+async def _clean_donors():
+    db = get_async_db()
+    keys = [key async for key in db.scan_iter(f"{engine.REUSE_DONOR_PREFIX}*")]
+    if keys:
+        await db.delete(*keys)
+
+
+@pytest.fixture
+async def env(monkeypatch):
+    await _clean_donors()
+    agent = f"agent-{uuid4().hex}"
+    file_manager = LocalFileManager()
+    cat = FakeCat(agent, file_manager)
+    rabbit_hole = RabbitHole()
+    rabbit_hole.cat = cat
+    rabbit_hole.stray = None
+    calls = {"parse": 0}
+
+    async def fake_parse(self, source, file_bytes, content_type):
+        calls["parse"] += 1
+        return (
+            [Document(page_content=f"{source}-0", metadata={"page": 0}),
+             Document(page_content=f"{source}-1", metadata={"page": 1})],
+            [{"image_bytes": b"\x89PNG"}],
+        )
+
+    monkeypatch.setattr(RabbitHole, "_parse_to_docs", fake_parse)
+
+    # The chunker settings come from RedisJSON in production: on a plain Redis (as the local test one) that command is
+    # missing. A constant settings value keeps the reuse key deterministic and lets the formula itself stay untouched.
+    async def fake_service_settings(key_id, category):
+        return {"name": "test-chunker", "value": {}}
+
+    monkeypatch.setattr(phases_module, "service_settings", fake_service_settings)
+
+    async def get_status(agent_id, chat_id, source):
+        return {"metadata": {}}
+
+    monkeypatch.setattr(crud_ingestions, "get_status", get_status)
+
+    phase = ParsingChunkingPhase(rabbit_hole)
+
+    async def run(name, data=BYTES, chat_id=None):
+        file_manager.write_file(data, name, chunks.owner_folder(agent, chat_id))
+        source = IngestionSource(agent, chat_id, name)
+        return await engine.run_phase(phase, source, cat)
+
+    async def key_for(name, data=BYTES, chat_id=None):
+        """The donor key the phase computes for ``name`` with ``data`` (the key does not include the name)."""
+        file_manager.write_file(data, name, chunks.owner_folder(agent, chat_id))
+        reuse_key = await phase.reuse_key(IngestionSource(agent, chat_id, name), cat)
+        return engine.donor_key(phase, reuse_key)
+
+    # the default sources are ``.pdf``: their content type is the one ``mimetypes`` guesses
+    key = await key_for("probe.pdf")
+
+    try:
+        yield SimpleNamespace(
+            rabbit_hole=rabbit_hole, cat=cat, file_manager=file_manager, agent=agent, calls=calls,
+            run=run, key=key, key_for=key_for, phase=phase, db=get_async_db(),
+        )
+    finally:
+        await _clean_donors()
+
+
+async def test_a_cache_hit_copies_the_donor_without_parsing(env):
+    # prime the cache: the donor is parsed, its index written
+    assert (await env.run("donor.pdf")).status == "done"
+    assert env.calls["parse"] == 1
+    donor_docs, _ = chunks.read_chunks(env.file_manager, env.agent, None, "donor.pdf")
+
+    env.calls["parse"] = 0
+    result = await env.run("copy.pdf")
+
+    assert result.status == "done"
+    assert env.calls["parse"] == 0, "a cache hit must not call the parser"
+    assert result.processed == len(donor_docs)
+
+    docs, images = chunks.read_chunks(env.file_manager, env.agent, None, "copy.pdf")
+    assert [d.page_content for d in docs] == [d.page_content for d in donor_docs]
+    assert all(d.metadata["source"] == "copy.pdf" for d in docs)
+    assert all(d.metadata["hash"] == FILE_HASH for d in docs)
+    assert images[0]["image_bytes"] == b"\x89PNG", "the donor's images are rewritten for the new source"
+
+    pending = env.rabbit_hole._pending_chunks
+    assert pending is not None and pending[0] == "copy.pdf" and pending[3] == BYTES
+
+
+async def test_a_cache_miss_parses_and_registers_the_donor(env):
+    result = await env.run("solo.pdf")
+
+    assert result.status == "done"
+    assert env.calls["parse"] == 1
+    raw = await env.db.get(env.key)
+    assert raw is not None, "a parsed source is registered as a donor for identical bytes"
+    assert '"source": "solo.pdf"' in raw
+    assert f'"agent": "{env.agent}"' in raw
+
+
+async def test_a_stale_donor_is_treated_as_a_miss(env):
+    # an index entry pointing at a source whose .rabbithole is gone (the artifact is what is missing)
+    await env.db.set(env.key, '{"agent": "someone", "chat_id": null, "source": "ghost.pdf"}')
+
+    result = await env.run("fresh.pdf")
+
+    assert result.status == "done"
+    assert env.calls["parse"] == 1, "a stale donor must fall through to the parser"
+    docs, _ = chunks.read_chunks(env.file_manager, env.agent, None, "fresh.pdf")
+    assert docs and all(d.metadata["source"] == "fresh.pdf" for d in docs)
+    raw = await env.db.get(env.key)
+    assert '"source": "fresh.pdf"' in raw, "the miss re-registers the current source"
+
+
+async def test_a_stale_hash_is_a_miss_not_a_wrong_copy(env):
+    # a donor parsed from bytes X records (reuse key of X) -> donorX
+    assert (await env.run("donorX.pdf")).status == "done"
+
+    # donorX is re-ingested with different bytes Y: its chunks are overwritten, the key of Y is registered, but the
+    # key of X is left behind pointing at donorX
+    env.calls["parse"] = 0
+    other = b"different content for the donor " * 30
+    assert (await env.run("donorX.pdf", data=other)).status == "done"
+    assert env.calls["parse"] == 1
+
+    # a source with the ORIGINAL bytes X must not copy donorX's Y chunks: the hash check turns it into a miss
+    env.calls["parse"] = 0
+    result = await env.run("later.pdf")
+
+    assert result.status == "done"
+    assert env.calls["parse"] == 1, "the stale X entry is a miss, never a wrong copy"
+    docs, _ = chunks.read_chunks(env.file_manager, env.agent, None, "later.pdf")
+    assert docs[0].page_content == "later.pdf-0", "parsed fresh, not the donor's overwritten chunks"
+
+
+async def test_a_different_content_type_does_not_share_the_donor(env):
+    assert (await env.run("same.pdf")).status == "done"
+
+    env.calls["parse"] = 0
+    assert (await env.run("same.txt")).status == "done"
+    assert env.calls["parse"] == 1, "a different content type has its own key: no reuse"
+
+    assert await env.db.get(await env.key_for("probe.pdf")) is not None
+    assert await env.db.get(await env.key_for("probe.txt")) is not None
+
+
+async def test_deleting_a_source_drops_the_index_entry_pointing_at_it(env):
+    assert (await env.run("gone.pdf")).status == "done"
+    assert await env.db.get(env.key) is not None
+
+    await engine.forget_phase_donors(env.phase, IngestionSource(env.agent, None, "gone.pdf"))
+
+    assert await env.db.get(env.key) is None, "the index entry of the deleted source is removed"
+
+
+# --- the embedding phase, through a real CheshireCat -------------------------------------------------------------
+
+
+@pytest.fixture
+def files(monkeypatch):
+    """Every CheshireCat of the test keeps its files (the default file manager of the tests keeps none)."""
+    local = LocalFileManager()
+    monkeypatch.setattr(CheshireCat, "file_manager", property(lambda self: local, lambda self, value: None))
+    return local
+
+
+@pytest.fixture
+def embeds(monkeypatch):
+    """The sources whose chunks were actually embedded (a copy bypasses the embedder)."""
+    calls = []
+    real = RabbitHole._embed_documents
+
+    async def counting(self, docs, source, *args, **kwargs):
+        calls.append(source)
+        return await real(self, docs, source, *args, **kwargs)
+
+    monkeypatch.setattr(RabbitHole, "_embed_documents", counting)
+    return calls
+
+
+@pytest.fixture
+def embedder_name(monkeypatch):
+    """The name of the embedder in the material settings: changing it is a change of the embedder."""
+    current = {"name": "embedder-1"}
+    real = phases_module.service_settings
+
+    async def service_settings(key_id, category):
+        return {"name": current["name"]} if category == "embedder" else await real(key_id, category)
+
+    monkeypatch.setattr(phases_module, "service_settings", service_settings)
+    return current
+
+
+async def ingest(cat, name, data=TEXT):
+    return await cat.rabbit_hole.ingest_file(
+        cat=cat, file=BytesIO(data), metadata={}, filename=name, content_type="text/plain",
+    )
+
+
+async def points_of(cat, name):
+    points, _ = await cat.vector_memory_handler.get_all_tenant_points(
+        str(VectorMemoryType.DECLARATIVE), metadata={"source": name}, with_vectors=False,
+    )
+    return points
+
+
+async def test_the_embedding_of_the_same_bytes_is_copied(cheshire_cat, files, embeds):
+    assert (await ingest(cheshire_cat, "a.txt"))["status"] == "completed"
+    assert embeds == ["a.txt"]
+    embeds.clear()
+
+    row = await ingest(cheshire_cat, "b.txt")
+
+    assert row["status"] == "completed"
+    assert embeds == [], "the vectors of an identical source are copied, not computed again"
+    a_points, b_points = await points_of(cheshire_cat, "a.txt"), await points_of(cheshire_cat, "b.txt")
+    assert b_points and len(b_points) == len(a_points)
+    assert all(point.payload["metadata"]["source"] == "b.txt" for point in b_points)
+    assert {point.id for point in a_points}.isdisjoint({point.id for point in b_points}), "the copies get fresh ids"
+
+
+async def test_a_different_embedder_embeds_again(cheshire_cat, files, embeds, embedder_name):
+    assert (await ingest(cheshire_cat, "a.txt"))["status"] == "completed"
+    embeds.clear()
+
+    embedder_name["name"] = "embedder-2"
+    row = await ingest(cheshire_cat, "b.txt")
+
+    assert row["status"] == "completed"
+    assert embeds == ["b.txt"], "a different embedder cannot reuse the vectors"
+    assert await points_of(cheshire_cat, "b.txt")

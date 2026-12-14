@@ -51,6 +51,12 @@ FAULTS = (None, None, "parse", "embed", "plugin_error", "plugin_not_ready", "emp
 TEXT = ("Down, down, down. Would the fall never come to an end? " * 40).encode()
 
 
+def text_for(name: str) -> bytes:
+    """Distinct bytes per source: the ``parsing_chunking`` dedup (same content hash + phase tag) reuses the chunks of
+    an already-parsed source, which would bypass the per-source ``parse`` fault injected below."""
+    return TEXT + b" " + name.encode()
+
+
 class GraphPhase(IngestionPhase):
     """A plugin phase after the embedding: fails or is not ready for the sources told so (instantiated for every run,
     as the RabbitHole does with the classes of the plugins)."""
@@ -245,7 +251,7 @@ async def test_the_lifecycle_of_the_sources(lizard, cheshire_cat, monkeypatch, o
 
     async def upload(name):
         return await cheshire_cat.rabbit_hole.ingest_file(
-            cat=cheshire_cat, file=BytesIO(TEXT), metadata={}, filename=name, content_type="text/plain",
+            cat=cheshire_cat, file=BytesIO(text_for(name)), metadata={}, filename=name, content_type="text/plain",
         )
 
     async def call(method, path, name):
@@ -257,7 +263,7 @@ async def test_the_lifecycle_of_the_sources(lizard, cheshire_cat, monkeypatch, o
     async def old_source(name):
         from langchain_core.documents import Document
 
-        cheshire_cat.file_manager.write_file(TEXT, name, agent)
+        cheshire_cat.file_manager.write_file(text_for(name), name, agent)
         rabbit_hole = await prepared(cheshire_cat)
         await rabbit_hole.store_documents([Document(page_content="old knowledge")], name, metadata={"author": "alice"})
 
@@ -384,7 +390,7 @@ async def test_the_lifecycle_of_the_sources(lizard, cheshire_cat, monkeypatch, o
         if kind == "ingest":
             world.faults[name] = fault
             world.not_ready_left[name] = 2
-            data = b"" if fault == "empty" else TEXT
+            data = b"" if fault == "empty" else text_for(name)
             row = await cheshire_cat.rabbit_hole.ingest_file(
                 cat=cheshire_cat, file=BytesIO(data), metadata={}, filename=name, content_type="text/plain",
             )

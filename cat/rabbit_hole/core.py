@@ -19,7 +19,13 @@ from langchain_core.documents.base import Blob, Document
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds.ingestions import IngestionStatus
 from cat.rabbit_hole import chunks, engine
-from cat.rabbit_hole.phases import PHASE_EMBEDDING, IngestionSource, PhaseGraphError, PhaseResult
+from cat.rabbit_hole.phases import (
+    PHASE_EMBEDDING,
+    PHASE_METADATA,
+    IngestionSource,
+    PhaseGraphError,
+    PhaseResult,
+)
 from cat.rabbit_hole.split import embedder_token_budget, split_oversized
 from cat.services.factory.embedder import embedding_size
 from cat.core_plugins.base_plugin.parsers import MimeTypeBasedParser
@@ -124,8 +130,7 @@ def _strip_image_payload(docs) -> None:
 DELETE_WAIT_SECONDS = 5
 
 
-#: The metadata of a chunk set by the phases themselves (not the custom metadata of the upload)
-_PHASE_METADATA = ("source", "when", "hash", "chat_id")
+#: Sentinel for "the key is absent" when intersecting the metadata shared by the points of a source.
 _MISSING = object()
 
 
@@ -632,7 +637,7 @@ class RabbitHole:
             content_type = mimetypes.guess_type(source.name)[0] or content_type
         await crud_ingestions.create_status(
             source.agent_id, source.chat_id, source.name, type_=source.type,
-            metadata={k: v for k, v in shared.items() if k not in _PHASE_METADATA}, content_type=content_type,
+            metadata={k: v for k, v in shared.items() if k not in PHASE_METADATA}, content_type=content_type,
         )
         return True
 
@@ -709,15 +714,18 @@ class RabbitHole:
         async with _ingestion_guard(_get_ingestion_semaphore()):
             return await self._parsing_chunking(source)
 
-    async def _parsing_chunking(self, source: IngestionSource) -> PhaseResult:
-        file_manager = self.cat.file_manager
+    async def _read_kept_bytes(self, source: IngestionSource) -> bytes | None:
+        """The bytes of the source: the ones of the upload in memory (first parse), or the copy kept on disk."""
         pending = getattr(self, "_pending", None)
         if pending and pending[0] == source.name:
-            file_bytes = pending[1]
-        else:
-            file_bytes = await asyncio.to_thread(
-                chunks.read_source_bytes, file_manager, source.agent_id, source.chat_id, source.name,
-            )
+            return pending[1]
+        return await asyncio.to_thread(
+            chunks.read_source_bytes, self.cat.file_manager, source.agent_id, source.chat_id, source.name,
+        )
+
+    async def _parsing_chunking(self, source: IngestionSource) -> PhaseResult:
+        file_manager = self.cat.file_manager
+        file_bytes = await self._read_kept_bytes(source)
         if file_bytes is None and source.type == "url":
             # e.g. the worker crashed while downloading it: download it again, and keep it
             _, file_bytes, content_type, _ = await self._resolve_source_bytes(source.name, source.name, None)
@@ -732,15 +740,15 @@ class RabbitHole:
                 status="error", reason=f"The source {source.name} was not kept: upload it again to process it",
             )
 
+        file_hash = hashlib.sha256(file_bytes).hexdigest()
         row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
         content_type = row.get("content_type") or mimetypes.guess_type(source.name)[0]
+
         docs, images = await self._parse_to_docs(source.name, file_bytes, content_type)
         if not docs:
             return PhaseResult(status="error", reason=f"No valid chunks found in the file '{source.name}'.")
 
-        docs = await self._prepare_documents(
-            docs, source.name, hashlib.sha256(file_bytes).hexdigest(), row.get("metadata") or {}, source.chat_id,
-        )
+        docs = await self._prepare_documents(docs, source.name, file_hash, row.get("metadata") or {}, source.chat_id)
         await asyncio.to_thread(chunks.delete_all, file_manager, source.agent_id, source.chat_id, source.name, True)
         await asyncio.to_thread(
             chunks.write_chunks, file_manager, source.agent_id, source.chat_id, source.name, docs, images,

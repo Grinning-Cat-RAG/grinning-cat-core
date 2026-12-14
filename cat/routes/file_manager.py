@@ -1,9 +1,10 @@
 import os
 from io import BytesIO
 from typing import Dict, List, Tuple
+import pymupdf
 from fastapi import APIRouter, BackgroundTasks, Body
 from pydantic import BaseModel
-from starlette.responses import StreamingResponse
+from starlette.responses import Response, StreamingResponse
 
 from cat.auth.connection import AuthorizedInfo
 from cat.auth.permissions import AuthPermission, AuthResource, check_permissions
@@ -118,6 +119,65 @@ async def get_attributes(
 
     list_files = info.cheshire_cat.file_manager.list_files(path)
     return FileManagerAttributes(files=list_files, size=sum(file.size for file in list_files))
+
+
+PDF_PAGE_DEFAULT_DPI = 150
+PDF_PAGE_MIN_DPI = 30
+PDF_PAGE_MAX_DPI = 600
+
+
+def _load_pdf(info: AuthorizedInfo, path: str, sanitized_source: str) -> pymupdf.Document:
+    """Load a PDF from the file manager. 404 when missing, 400 when it is not a PDF."""
+    file_content = info.cheshire_cat.file_manager.download_file(os.path.join(path, sanitized_source))
+    if file_content is None:
+        raise CustomNotFoundException("File not found")
+
+    if b"%PDF-" not in file_content[:1024]:
+        raise CustomValidationException("Not a PDF file")
+
+    try:
+        return pymupdf.open(stream=file_content, filetype="pdf")
+    except Exception as e:
+        raise CustomValidationException(f"Not a valid PDF file: {e}")
+
+
+@router.get("/files/{source_name:path}/pages")
+async def get_pdf_page_count(
+    source_name: str,
+    info: AuthorizedInfo = check_permissions(AuthResource.MEMORY, AuthPermission.READ),
+) -> Dict[str, int]:
+    """Return the page count of a PDF source."""
+    path, _, _ = get_from_info(info)
+    sanitized_source = sanitize_source_name(source_name, path=path)
+
+    doc = _load_pdf(info, path, sanitized_source)
+    try:
+        return {"count": doc.page_count}
+    finally:
+        doc.close()
+
+
+@router.get("/files/{source_name:path}/pages/{page}")
+async def render_pdf_page(
+    source_name: str,
+    page: int,
+    dpi: int = PDF_PAGE_DEFAULT_DPI,
+    info: AuthorizedInfo = check_permissions(AuthResource.MEMORY, AuthPermission.READ),
+) -> Response:
+    """Render a single PDF page (1-based) to a PNG image, so a chat reference can open one page."""
+    path, _, _ = get_from_info(info)
+    sanitized_source = sanitize_source_name(source_name, path=path)
+
+    doc = _load_pdf(info, path, sanitized_source)
+    try:
+        if page < 1 or page > doc.page_count:
+            raise CustomNotFoundException(f"Page {page} out of range (1-{doc.page_count})")
+
+        dpi = max(PDF_PAGE_MIN_DPI, min(dpi, PDF_PAGE_MAX_DPI))
+        pixmap = doc[page - 1].get_pixmap(dpi=dpi)
+        return Response(content=pixmap.tobytes("png"), media_type="image/png")
+    finally:
+        doc.close()
 
 
 @router.get("/files/{source_name:path}")

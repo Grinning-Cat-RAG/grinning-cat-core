@@ -314,8 +314,9 @@ async def test_a_change_of_the_embedder_reembeds_the_stored_chunks_and_reingests
     lizard, cheshire_cat, files, embedder_name, parses,
 ):
     await ingest(cheshire_cat, "stateful.txt")
-    # a source ingested before the states existed: points and file, no row
-    files.write_file(TEXT, "legacy.txt", cheshire_cat.agent_key)
+    # a source ingested before the states existed: points and file, no row. Distinct bytes: the parsing dedup would
+    # otherwise reuse the chunks of an identical-byte source and the legacy one would not be parsed again.
+    files.write_file(TEXT + b" legacy", "legacy.txt", cheshire_cat.agent_key)
     rabbit_hole = __import__("copy").copy(cheshire_cat.rabbit_hole)
     await rabbit_hole.setup(cheshire_cat)
     from langchain_core.documents import Document
