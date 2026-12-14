@@ -6,6 +6,8 @@ import json
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.rabbit_hole import chunks
 from cat.rabbit_hole.core import RabbitHole
@@ -21,6 +23,15 @@ from cat.rabbit_hole.phases import (
 from cat.services.memory.models import Record
 
 SOURCE = IngestionSource(agent_id="agent1", chat_id=None, name="doc.txt")
+
+
+@pytest.fixture(autouse=True)
+def _fake_ingestion_row(monkeypatch):
+    """Keep the parsing diagnostics off Redis: the row is absent unless a test provides one."""
+    async def get_status(agent_id, chat_id, name):
+        return None
+
+    monkeypatch.setattr(crud_ingestions, "get_status", get_status)
 
 
 class FakeFileManager:
@@ -151,7 +162,15 @@ def _store_image(files, source, index, data=b"img"):
 
 def _clean_fixture(embedder=None, plugin_manager=None):
     files = FakeFileManager()
-    _store_chunks(files, SOURCE, [_doc("first chunk"), _doc("second chunk")], images=[{"image_mime_type": "image/png"}])
+    _store_chunks(
+        files,
+        SOURCE,
+        [
+            _doc("first chunk of clean text. " * 10),
+            _doc("second chunk of clean text. " * 10),
+        ],
+        images=[{"image_mime_type": "image/png"}],
+    )
     _store_image(files, SOURCE, 0)
     return FakeCat(files, embedder=embedder, plugin_manager=plugin_manager)
 

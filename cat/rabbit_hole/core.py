@@ -20,7 +20,16 @@ from langchain_core.documents.base import Blob, Document
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds.ingestions import IngestionStatus
 from cat.rabbit_hole import chunks, engine
-from cat.rabbit_hole.diagnosis import DOCTOR_MAX_POINTS, Finding, PhaseDiagnosis, is_chunk_point
+from cat.rabbit_hole.diagnosis import (
+    DOCTOR_BOILERPLATE_RATIO,
+    DOCTOR_MARKUP_RATIO,
+    DOCTOR_MAX_POINTS,
+    DOCTOR_MIN_CHARS_PER_PAGE,
+    DOCTOR_MOJIBAKE_RATIO,
+    Finding,
+    PhaseDiagnosis,
+    is_chunk_point,
+)
 from cat.rabbit_hole.phases import (
     PHASE_EMBEDDING,
     PHASE_PARSING_CHUNKING,
@@ -138,6 +147,186 @@ def _has_image_payload(value: Any) -> bool:
     if isinstance(value, list):
         return any(_has_image_payload(item) for item in value)
     return False
+
+
+#: The leading bytes expected for the file extensions the doctor can verify.
+_MAGIC_SIGNATURES: Dict[str, bytes] = {
+    ".pdf": b"%PDF",
+    ".zip": b"PK\x03\x04",
+    ".docx": b"PK\x03\x04",
+    ".xlsx": b"PK\x03\x04",
+    ".pptx": b"PK\x03\x04",
+    ".odt": b"PK\x03\x04",
+    ".ods": b"PK\x03\x04",
+    ".odp": b"PK\x03\x04",
+    ".epub": b"PK\x03\x04",
+    ".doc": b"\xd0\xcf\x11\xe0",
+    ".xls": b"\xd0\xcf\x11\xe0",
+    ".ppt": b"\xd0\xcf\x11\xe0",
+    ".png": b"\x89PNG",
+    ".jpg": b"\xff\xd8\xff",
+    ".jpeg": b"\xff\xd8\xff",
+}
+#: Replacement characters and common UTF-8-decoded-as-Latin-1 mojibake sequences.
+_MOJIBAKE_RE = re.compile(r"\ufffd|Ã[\x80-\xbf]|â€[\x80-\xbf]?|Â[\x80-\xbf]|ðŸ[\x80-\xbf]")
+#: HTML/XML tags and character entities.
+_MARKUP_RE = re.compile(r"</?[A-Za-z][^>]*>|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9A-Fa-f]+);")
+#: Diary warnings that report truncation, a page/size limit or a timeout.
+_TRUNCATED_RE = re.compile(
+    r"truncat|page[\s_-]*limit|size[\s_-]*limit|max[\s_-]*(?:pages?|size)|timeout|timed[\s_-]*out|time[\s_-]*limit",
+    re.IGNORECASE,
+)
+#: Diary warnings that report a parser fallback.
+_FALLBACK_RE = re.compile(r"fallback", re.IGNORECASE)
+
+
+def _normalized_lines(text: str) -> set[str]:
+    """The non-empty lines of ``text``, whitespace-collapsed and lowercased."""
+    return {
+        re.sub(r"\s+", " ", line).strip().lower()
+        for line in text.splitlines()
+        if line.strip()
+    }
+
+
+def _is_table_like_line(line: str) -> bool:
+    """Whether ``line`` looks like a flattened table row (pipes, tabs or aligned columns)."""
+    if line.count("|") >= 3 or line.count("\t") >= 3:
+        return True
+    return len(re.findall(r"(?<=\S) {2,}(?=\S)", line)) >= 3
+
+
+def _diagnose_source_integrity(
+    source: IngestionSource,
+    source_bytes: bytes | None,
+    row: Dict[str, Any],
+    findings: List[Finding],
+) -> None:
+    """Append the content-type, magic and encryption findings of the source to ``findings``."""
+    content_type = row.get("content_type")
+    if row.get("type") == "file":
+        normalized = (content_type or "").split(";")[0].strip().lower()
+        if not normalized or normalized == "application/octet-stream":
+            findings.append(Finding(
+                code="parsing.content_type_missing", severity="warning",
+                detail=f"The file source {source.name} has no usable content type ({content_type!r})",
+            ))
+    if not source_bytes:
+        return
+    head = source_bytes[:4096]
+    tail = source_bytes[-4096:]
+    extension = os.path.splitext(source.name)[1].lower()
+    expected = _MAGIC_SIGNATURES.get(extension)
+    if expected is not None and not head.startswith(expected):
+        findings.append(Finding(
+            code="parsing.magic_mismatch", severity="warning",
+            detail=f"The bytes of {source.name} do not match the {extension} signature",
+        ))
+    if (head.startswith(b"%PDF") or extension == ".pdf") and (b"/Encrypt" in head or b"/Encrypt" in tail):
+        findings.append(Finding(
+            code="parsing.encrypted", severity="error",
+            detail=f"The PDF source {source.name} is encrypted",
+        ))
+
+
+def _diagnose_text_integrity(
+    source: IngestionSource,
+    docs: List[Dict[str, Any]],
+    images: List[Dict[str, Any]],
+    row: Dict[str, Any],
+    findings: List[Finding],
+) -> None:
+    """Append the text-integrity and diary-warning findings of the source to ``findings``."""
+    texts = [str(doc.get("page_content") or "") for doc in docs]
+    total_chars = sum(len(text) for text in texts)
+
+    if docs and images and total_chars / len(docs) < DOCTOR_MIN_CHARS_PER_PAGE:
+        findings.append(Finding(
+            code="parsing.low_text_yield", severity="warning",
+            detail=(
+                f"The source {source.name} yields {total_chars / len(docs):.1f} chars per document "
+                f"(below {DOCTOR_MIN_CHARS_PER_PAGE}) with {len(images)} extracted images"
+            ),
+            count=int(total_chars / len(docs)), expected=DOCTOR_MIN_CHARS_PER_PAGE,
+        ))
+
+    if total_chars:
+        joined = "".join(texts)
+        damaged = sum(len(match.group(0)) for match in _MOJIBAKE_RE.finditer(joined))
+        ratio = damaged / total_chars
+        if ratio > DOCTOR_MOJIBAKE_RATIO:
+            findings.append(Finding(
+                code="parsing.encoding_damage", severity="warning",
+                detail=f"The source {source.name} has an encoding damage ratio of {ratio:.4f}",
+                count=damaged, expected=total_chars,
+            ))
+        markup = sum(len(match.group(0)) for match in _MARKUP_RE.finditer(joined))
+        ratio = markup / total_chars
+        if ratio > DOCTOR_MARKUP_RATIO:
+            findings.append(Finding(
+                code="parsing.markup_residue", severity="warning",
+                detail=f"The source {source.name} has a markup residue ratio of {ratio:.4f}",
+                count=markup, expected=total_chars,
+            ))
+
+    if len(docs) >= 2:
+        line_chunks: Dict[str, int] = {}
+        for text in texts:
+            for line in _normalized_lines(text):
+                line_chunks[line] = line_chunks.get(line, 0) + 1
+        repeated_line, repeated_count = max(line_chunks.items(), key=lambda item: item[1], default=("", 0))
+        if repeated_count >= 2 and repeated_count > DOCTOR_BOILERPLATE_RATIO * len(docs):
+            findings.append(Finding(
+                code="parsing.boilerplate", severity="warning",
+                detail=(
+                    f"A line is repeated in {repeated_count} of {len(docs)} chunks of {source.name}: "
+                    f"{repeated_line[:80]!r}"
+                ),
+                count=repeated_count, expected=len(docs),
+            ))
+
+    table_lines = sum(
+        1 for text in texts for line in text.splitlines() if _is_table_like_line(line)
+    )
+    if table_lines >= 2:
+        findings.append(Finding(
+            code="parsing.table_flattened", severity="info",
+            detail=f"The source {source.name} has {table_lines} table-like lines",
+            count=table_lines,
+        ))
+
+    languages = set()
+    for doc in docs:
+        metadata = doc.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("language"):
+            languages.add(str(metadata["language"]))
+    if len(languages) > 1:
+        findings.append(Finding(
+            code="parsing.language_mixed", severity="info",
+            detail=f"The source {source.name} carries multiple parser languages: {', '.join(sorted(languages))}",
+        ))
+
+    warnings = crud_ingestions.source_warnings(row) if row else []
+    truncated = []
+    fallback = []
+    for warning in warnings:
+        text = " ".join(str(value) for value in warning.values())
+        if _TRUNCATED_RE.search(text):
+            truncated.append(warning)
+        if _FALLBACK_RE.search(text):
+            fallback.append(warning)
+    if truncated:
+        findings.append(Finding(
+            code="parsing.truncated", severity="warning",
+            detail=f"A diary warning of {source.name} reports truncation or a limit: {truncated[0]}",
+            count=len(truncated),
+        ))
+    if fallback:
+        findings.append(Finding(
+            code="parsing.parser_fallback", severity="info",
+            detail=f"A diary warning of {source.name} reports a parser fallback: {fallback[0]}",
+            count=len(fallback),
+        ))
 
 
 #: Seconds an HTTP deletion waits for an ingestion of the same source to end, before answering 409 (retry later)
@@ -786,29 +975,57 @@ class RabbitHole:
         folder = chunks.owner_folder(source.agent_id, source.chat_id)
         sha = chunks.source_id(source.name)
         findings: List[Finding] = []
+        io_errors: List[str] = []
 
-        source_bytes = await asyncio.to_thread(
-            chunks.read_source_bytes, file_manager, source.agent_id, source.chat_id, source.name,
-        )
-        if source_bytes is None:
+        source_bytes = None
+        source_read_failed = False
+        try:
+            source_bytes = await asyncio.to_thread(
+                chunks.read_source_bytes, file_manager, source.agent_id, source.chat_id, source.name,
+            )
+        except FileNotFoundError:
+            source_bytes = None
+        except OSError as e:
+            source_read_failed = True
+            io_errors.append(f"reading the source bytes: {e}")
+        if source_bytes is None and not source_read_failed:
             findings.append(Finding(
                 code="parsing.bytes_missing", severity="error",
                 detail=f"The bytes of the source {source.name} are missing",
             ))
-        elif len(source_bytes) == 0:
+        elif source_bytes is not None and len(source_bytes) == 0:
             findings.append(Finding(
                 code="parsing.source_empty", severity="error",
                 detail=f"The stored bytes of the source {source.name} are empty",
             ))
 
-        raw = await asyncio.to_thread(
-            file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.json"), folder,
-        )
+        row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
+        _diagnose_source_integrity(source, source_bytes, row, findings)
+
+        raw = None
+        chunks_read_failed = False
+        try:
+            raw = await asyncio.to_thread(
+                file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.json"), folder,
+            )
+        except FileNotFoundError:
+            raw = None
+        except OSError as e:
+            chunks_read_failed = True
+            io_errors.append(f"reading the stored chunks: {e}")
         if raw is None:
-            findings.append(Finding(
-                code="parsing.chunks_missing", severity="error",
-                detail=f"No chunks stored for the source {source.name}",
-            ))
+            if not chunks_read_failed:
+                findings.append(Finding(
+                    code="parsing.chunks_missing", severity="error",
+                    detail=f"No chunks stored for the source {source.name}",
+                ))
+            _diagnose_text_integrity(source, [], [], row, findings)
+            if io_errors:
+                findings.append(Finding(
+                    code="parsing.io_error", severity="error",
+                    detail=f"Reading the artifacts of {source.name} failed: {io_errors[0]}",
+                    count=len(io_errors),
+                ))
             findings = await run_diagnosis_hook(cat, PHASE_PARSING_CHUNKING, source, findings)
             return PhaseDiagnosis(
                 phase_id=PHASE_PARSING_CHUNKING,
@@ -888,8 +1105,16 @@ class RabbitHole:
                         detail=f"The stored hash of the source {source.name} does not match its bytes",
                     ))
 
-        stored_images = await asyncio.to_thread(chunks._stored, file_manager, folder, source.name)
-        if len(images) != len(stored_images):
+        _diagnose_text_integrity(source, docs, images, row, findings)
+
+        stored_images = None
+        try:
+            stored_images = await asyncio.to_thread(chunks._stored, file_manager, folder, source.name)
+        except FileNotFoundError:
+            stored_images = []
+        except OSError as e:
+            io_errors.append(f"listing the stored images: {e}")
+        if stored_images is not None and len(images) != len(stored_images):
             findings.append(Finding(
                 code="parsing.image_count_mismatch", severity="error",
                 detail=(
@@ -901,9 +1126,15 @@ class RabbitHole:
 
         missing_images = 0
         for index in range(len(images)):
-            data = await asyncio.to_thread(
-                file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.img{index}"), folder,
-            )
+            try:
+                data = await asyncio.to_thread(
+                    file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.img{index}"), folder,
+                )
+            except FileNotFoundError:
+                data = None
+            except OSError as e:
+                io_errors.append(f"reading image {index}: {e}")
+                continue
             if data is None:
                 missing_images += 1
         if missing_images:
@@ -911,6 +1142,13 @@ class RabbitHole:
                 code="parsing.image_file_missing", severity="error",
                 detail=f"{missing_images} referenced image files are missing for the source {source.name}",
                 count=missing_images, expected=len(images),
+            ))
+
+        if io_errors:
+            findings.append(Finding(
+                code="parsing.io_error", severity="error",
+                detail=f"Reading the artifacts of {source.name} failed: {io_errors[0]}",
+                count=len(io_errors),
             ))
 
         findings = await run_diagnosis_hook(cat, PHASE_PARSING_CHUNKING, source, findings)

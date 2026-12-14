@@ -20,6 +20,14 @@ def _env_int(name: str, default: int) -> int:
     return int(value)
 
 
+def _env_float(name: str, default: float) -> float:
+    """The float value of the environment variable ``name``, or ``default`` when unset or empty."""
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return float(value)
+
+
 #: A processing/reindexing row whose heartbeat is older than this has no live worker.
 DOCTOR_STALE_SECONDS = _env_int(
     "CAT_DOCTOR_STALE_SECONDS",
@@ -31,6 +39,14 @@ DOCTOR_NOT_STARTED_SECONDS = _env_int("CAT_DOCTOR_NOT_STARTED_SECONDS", 3600)
 DOCTOR_PHASE_TIMEOUT_SECONDS = _env_int("CAT_DOCTOR_PHASE_TIMEOUT_SECONDS", 120)
 #: The maximum number of points read for a source during a diagnosis.
 DOCTOR_MAX_POINTS = _env_int("CAT_DOCTOR_MAX_POINTS", 5000)
+#: The minimum extracted characters per document before a source with images is flagged as low yield.
+DOCTOR_MIN_CHARS_PER_PAGE = _env_int("CAT_DOCTOR_MIN_CHARS_PER_PAGE", 200)
+#: The maximum ratio of replacement/mojibake characters in the extracted text.
+DOCTOR_MOJIBAKE_RATIO = _env_float("CAT_DOCTOR_MOJIBAKE_RATIO", 0.01)
+#: The maximum ratio of HTML/XML markup characters in the extracted text.
+DOCTOR_MARKUP_RATIO = _env_float("CAT_DOCTOR_MARKUP_RATIO", 0.02)
+#: The maximum fraction of chunks that may repeat the same normalized line.
+DOCTOR_BOILERPLATE_RATIO = _env_float("CAT_DOCTOR_BOILERPLATE_RATIO", 0.6)
 
 
 @dataclass(frozen=True)
