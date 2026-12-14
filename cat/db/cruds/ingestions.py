@@ -447,6 +447,19 @@ async def is_in_maintenance(agent_id: str) -> bool:
     return bool(await get_async_db().exists(maintenance_key(agent_id)))
 
 
+async def get_maintenance(agent_id: str) -> Dict | None:
+    """The maintenance marker of the agent (``since`` and remaining ``ttl`` in seconds), or None when absent.
+
+    Read-only: reads the stored value and its remaining TTL with ``PTTL``, never writes."""
+    key = maintenance_key(agent_id)
+    value = _unwrap(await crud.read(key))
+    if not value:
+        return None
+    pttl = await get_async_db().pttl(key)
+    ttl = None if pttl is None or pttl < 0 else max(0, round(pttl / 1000))
+    return {"since": value.get("since"), "ttl": ttl}
+
+
 async def start_vector_transfer(agent_id: str) -> float:
     """Record that the points of the agent are being copied to a new vector database; returns the start (``since``).
 

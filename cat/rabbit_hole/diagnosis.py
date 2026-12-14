@@ -35,6 +35,8 @@ DOCTOR_STALE_SECONDS = _env_int(
 )
 #: An uploaded/downloading/downloaded row older than this was never started.
 DOCTOR_NOT_STARTED_SECONDS = _env_int("CAT_DOCTOR_NOT_STARTED_SECONDS", 3600)
+#: A ``deleting`` row older than this has no live deletion worker.
+DOCTOR_DELETING_STALE_SECONDS = _env_int("CAT_DOCTOR_DELETING_STALE_SECONDS", 3600)
 #: The timeout of a single phase diagnosis.
 DOCTOR_PHASE_TIMEOUT_SECONDS = _env_int("CAT_DOCTOR_PHASE_TIMEOUT_SECONDS", 120)
 #: The maximum number of points read for a source during a diagnosis.
