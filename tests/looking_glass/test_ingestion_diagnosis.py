@@ -434,7 +434,7 @@ async def _diagnose_embedding(cat, monkeypatch, row=None, source=SOURCE):
 
 
 async def test_a_clean_embedding_is_ok(monkeypatch):
-    handler = FakeVectorHandler(points=[_point("p1", _vector()), _point("p2", _vector())])
+    handler = FakeVectorHandler(points=[_point("p1", _vector(value=0.1)), _point("p2", _vector(value=0.2))])
     cat = _embedding_cat(handler=handler)
 
     diagnosis = await _diagnose_embedding(cat, monkeypatch, row={"embedder_name": "fake-embedder"})

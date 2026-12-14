@@ -22,6 +22,7 @@ from cat.db.cruds.ingestions import IngestionStatus
 from cat.rabbit_hole import chunks, engine
 from cat.rabbit_hole.diagnosis import (
     DOCTOR_BOILERPLATE_RATIO,
+    DOCTOR_DUP_VECTOR_RATIO,
     DOCTOR_LEXICAL_DIVERSITY_MIN,
     DOCTOR_MARKUP_RATIO,
     DOCTOR_MAX_PAIRWISE,
@@ -1451,12 +1452,21 @@ class RabbitHole:
             file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.json"), folder,
         )
         expected: int | None = None
+        docs: List[Document] = []
         if raw is not None:
             payload = json.loads(raw)
             docs = [Document(**doc) for doc in (payload.get("docs") or [])]
             if split_enabled:
                 docs = split_oversized(docs, embedder_token_budget(), tokenizer)
             expected = len(docs)
+        stored_hash = next(
+            (
+                (doc.metadata or {}).get("hash")
+                for doc in docs
+                if (doc.metadata or {}).get("hash")
+            ),
+            None,
+        )
 
         row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
         row_embedder = row.get("embedder_name")
@@ -1519,7 +1529,40 @@ class RabbitHole:
                 ]
                 findings.extend(self._diagnose_embedding_points(
                     source, chunk_points, expected, embedder_size, embedder, split_enabled, tokenizer,
+                    stored_hash,
                 ))
+
+        probe: Callable[[str], Awaitable[Any]] | None = getattr(handler, "diagnose_collection", None)
+        if probe is not None:
+            try:
+                collection_info = await probe(collection)
+            except Exception as e:  # noqa: BLE001 - a store failure is a finding, not a crash
+                findings.append(Finding(
+                    code="embedding.store_unavailable", severity="error",
+                    detail=f"Cannot inspect the collection {collection} of the source {source.name}: {e}",
+                ))
+            else:
+                if collection_info:
+                    dimensions = collection_info.get("dimensions")
+                    if dimensions is not None and dimensions != embedder_size:
+                        findings.append(Finding(
+                            code="embedding.collection_dim_mismatch", severity="error",
+                            detail=(
+                                f"The collection {collection} has dimension {dimensions} "
+                                f"but the active embedder size is {embedder_size}"
+                            ),
+                            count=dimensions, expected=embedder_size,
+                        ))
+                    distance = collection_info.get("distance")
+                    expected_distance = getattr(getattr(handler, "Distance", None), "COSINE", "Cosine")
+                    if distance is not None and distance != expected_distance:
+                        findings.append(Finding(
+                            code="embedding.collection_metric", severity="warning",
+                            detail=(
+                                f"The collection {collection} uses distance {distance!r} "
+                                f"instead of {expected_distance!r}"
+                            ),
+                        ))
 
         findings = await run_diagnosis_hook(cat, PHASE_EMBEDDING, source, findings)
         return PhaseDiagnosis(
@@ -1537,6 +1580,7 @@ class RabbitHole:
         embedder,
         split_enabled: bool,
         tokenizer: Callable[[str], int],
+        stored_hash: str | None = None,
     ) -> List[Finding]:
         """The findings of the text points of a source: presence, vectors, ids, budget and expected count."""
         findings: List[Finding] = []
@@ -1593,6 +1637,68 @@ class RabbitHole:
                     detail=f"{duplicates} duplicate point ids for the source {source.name}",
                     count=duplicates, expected=len(ids),
                 ))
+
+            lengths = [
+                len(point.vector) for point in points
+                if isinstance(point.vector, (list, tuple)) and point.vector
+            ]
+            if len(set(lengths)) > 1:
+                length_counts: Dict[int, int] = {}
+                for length in lengths:
+                    length_counts[length] = length_counts.get(length, 0) + 1
+                majority = max(length_counts, key=lambda length: length_counts[length])
+                minority = sum(1 for length in lengths if length != majority)
+                findings.append(Finding(
+                    code="embedding.mixed_dimensions", severity="error",
+                    detail=(
+                        f"The source {source.name} has mixed vector dimensions among its chunk points: "
+                        f"{', '.join(str(length) for length in sorted(length_counts))}"
+                    ),
+                    count=minority, expected=len(lengths),
+                ))
+
+            vector_hashes: Dict[str, int] = {}
+            seen_ids: set[int | str] = set()
+            hashed_points = 0
+            for point in points:
+                if point.id in seen_ids:
+                    continue
+                seen_ids.add(point.id)
+                vector = point.vector
+                if not isinstance(vector, (list, tuple)) or not vector:
+                    continue
+                digest = hashlib.sha256(
+                    json.dumps(list(vector), separators=(",", ":")).encode()
+                ).hexdigest()
+                vector_hashes[digest] = vector_hashes.get(digest, 0) + 1
+                hashed_points += 1
+            duplicate_points = sum(count for count in vector_hashes.values() if count > 1)
+            if hashed_points and duplicate_points / hashed_points > DOCTOR_DUP_VECTOR_RATIO:
+                findings.append(Finding(
+                    code="embedding.duplicate_vectors", severity="warning",
+                    detail=(
+                        f"{duplicate_points} of {hashed_points} chunk points of {source.name} "
+                        f"share identical vectors (ratio above {DOCTOR_DUP_VECTOR_RATIO})"
+                    ),
+                    count=duplicate_points, expected=hashed_points,
+                ))
+
+            if stored_hash:
+                stale = 0
+                for point in points:
+                    metadata = (point.payload or {}).get("metadata") or {}
+                    point_hash = metadata.get("hash")
+                    if point_hash and point_hash != stored_hash:
+                        stale += 1
+                if stale:
+                    findings.append(Finding(
+                        code="embedding.stale_points", severity="error",
+                        detail=(
+                            f"{stale} chunk points of {source.name} carry a hash different from "
+                            f"the stored source hash"
+                        ),
+                        count=stale, expected=len(points),
+                    ))
 
             budget = getattr(embedder, "max_input_tokens", None)
             if budget is None and split_enabled:

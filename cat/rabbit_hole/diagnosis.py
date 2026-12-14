@@ -59,6 +59,8 @@ DOCTOR_OVERLAP_TOLERANCE = _env_float("CAT_DOCTOR_OVERLAP_TOLERANCE", 0.5)
 DOCTOR_LEXICAL_DIVERSITY_MIN = _env_float("CAT_DOCTOR_LEXICAL_DIVERSITY_MIN", 0.2)
 #: The maximum non-letter/digit character ratio before the source is flagged as non-text.
 DOCTOR_NON_TEXT_RATIO_MAX = _env_float("CAT_DOCTOR_NON_TEXT_RATIO_MAX", 0.6)
+#: The maximum fraction of chunk points that may share an identical vector hash.
+DOCTOR_DUP_VECTOR_RATIO = _env_float("CAT_DOCTOR_DUP_VECTOR_RATIO", 0.5)
 
 
 @dataclass(frozen=True)
