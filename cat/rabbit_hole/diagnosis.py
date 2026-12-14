@@ -1,0 +1,67 @@
+"""The data model of the ingestion doctor: findings, phase diagnoses, and the doctor thresholds.
+
+The doctor is read-only: every phase diagnoses the artifacts it produces and returns a ``PhaseDiagnosis``; the
+orchestrator aggregates the findings and decides the exit code. This module has no side effects and imports only the
+standard library, so plugins and scripts can import it safely.
+"""
+import os
+from dataclasses import dataclass
+from typing import Literal
+
+SEVERITIES = ("error", "warning", "info")
+PHASE_STATUSES = ("ok", "findings", "skipped", "not_covered", "failed")
+
+
+def _env_int(name: str, default: int) -> int:
+    """The integer value of the environment variable ``name``, or ``default`` when unset or empty."""
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return int(value)
+
+
+#: A processing/reindexing row whose heartbeat is older than this has no live worker.
+DOCTOR_STALE_SECONDS = _env_int(
+    "CAT_DOCTOR_STALE_SECONDS",
+    max(3 * _env_int("CAT_INGESTION_RESUME_INTERVAL_SECONDS", 60), 300),
+)
+#: An uploaded/downloading/downloaded row older than this was never started.
+DOCTOR_NOT_STARTED_SECONDS = _env_int("CAT_DOCTOR_NOT_STARTED_SECONDS", 3600)
+#: The timeout of a single phase diagnosis.
+DOCTOR_PHASE_TIMEOUT_SECONDS = _env_int("CAT_DOCTOR_PHASE_TIMEOUT_SECONDS", 120)
+#: The maximum number of points read for a source during a diagnosis.
+DOCTOR_MAX_POINTS = _env_int("CAT_DOCTOR_MAX_POINTS", 5000)
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One diagnostic finding of a source: a code, a severity, a human-readable detail and optional counts."""
+
+    code: str
+    severity: Literal["error", "warning", "info"]
+    detail: str
+    count: int | None = None
+    expected: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.severity not in SEVERITIES:
+            raise ValueError(f"Invalid severity {self.severity!r}: one of {SEVERITIES}")
+
+
+@dataclass(frozen=True)
+class PhaseDiagnosis:
+    """The outcome of a phase diagnosis: its status, the findings it produced and an optional reason."""
+
+    phase_id: str
+    status: Literal["ok", "findings", "skipped", "not_covered", "failed"]
+    findings: tuple[Finding, ...] = ()
+    reason: str | None = None
+
+
+def is_chunk_point(meta: dict[str, object]) -> bool:
+    """Whether a point's metadata describes a text chunk (not an image, a catalogue card or a card segment)."""
+    return (
+        not meta.get("image")
+        and not meta.get("is_catalogue_card")
+        and not meta.get("is_catalogue_card_segment")
+    )
