@@ -3,6 +3,7 @@ import asyncio
 import functools
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -19,7 +20,7 @@ from langchain_core.documents.base import Blob, Document
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds.ingestions import IngestionStatus
 from cat.rabbit_hole import chunks, engine
-from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis
+from cat.rabbit_hole.diagnosis import DOCTOR_MAX_POINTS, Finding, PhaseDiagnosis, is_chunk_point
 from cat.rabbit_hole.phases import (
     PHASE_EMBEDDING,
     PHASE_PARSING_CHUNKING,
@@ -34,7 +35,7 @@ from cat.core_plugins.base_plugin.parsers import MimeTypeBasedParser
 from cat.env import get_env_bool, get_env_int
 from cat.log import log
 from cat.services.factory.chunker import BaseChunker
-from cat.services.memory.models import PointStruct, VectorMemoryType
+from cat.services.memory.models import PointStruct, Record, VectorMemoryType
 from cat.utils import guess_file_type, is_url as fnc_is_url
 
 # Process-wide semaphore bounding the parsing and embedding phases running at the same time.
@@ -918,6 +919,195 @@ class RabbitHole:
             status="ok" if not findings else "findings",
             findings=tuple(findings),
         )
+
+    async def diagnose_embedding(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the artifacts of the ``embedding`` phase for a source (read-only).
+
+        Reads the stored chunks (never ``read_chunks``), the active embedder and the source's points without writing
+        anything; fires the diagnostic hook for non-phase producers and returns the findings."""
+        file_manager = cat.file_manager
+        folder = chunks.owner_folder(source.agent_id, source.chat_id)
+        sha = chunks.source_id(source.name)
+        findings: List[Finding] = []
+
+        embedder = await cat.lizard.embedder()
+        embedder_size = await embedding_size(embedder)
+        embedder_name = getattr(embedder, "name", None) or embedder.__class__.__name__
+        split_enabled = get_env_bool("CAT_INGESTION_SPLIT_OVERSIZED")
+        tokenizer = getattr(embedder, "_estimate_tokens", None) or default_tokenizer
+
+        raw = await asyncio.to_thread(
+            file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.json"), folder,
+        )
+        expected: int | None = None
+        if raw is not None:
+            payload = json.loads(raw)
+            docs = [Document(**doc) for doc in (payload.get("docs") or [])]
+            if split_enabled:
+                docs = split_oversized(docs, embedder_token_budget(), tokenizer)
+            expected = len(docs)
+
+        row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
+        row_embedder = row.get("embedder_name")
+        if row_embedder and row_embedder != embedder_name:
+            findings.append(Finding(
+                code="embedding.embedder_drift", severity="warning",
+                detail=(
+                    f"The source {source.name} was embedded with {row_embedder!r} "
+                    f"but the active embedder is {embedder_name!r}"
+                ),
+            ))
+
+        collection = self._collection(source.chat_id)
+        handler = cat.vector_memory_handler
+        provider = getattr(handler, "diagnose_source_points", None)
+        if provider is not None:
+            try:
+                raw_findings = await provider(collection, source.name, source.chat_id)
+            except Exception as e:  # noqa: BLE001 - a store failure is a finding, not a crash
+                findings.append(Finding(
+                    code="embedding.store_unavailable", severity="error",
+                    detail=f"Cannot read the points of the source {source.name}: {e}",
+                ))
+            else:
+                for item in raw_findings or []:
+                    if isinstance(item, Finding):
+                        findings.append(item)
+                    else:
+                        findings.append(Finding(
+                            code=item["code"],
+                            severity=item["severity"],
+                            detail=item.get("detail", ""),
+                            count=item.get("count"),
+                            expected=item.get("expected"),
+                        ))
+        else:
+            try:
+                points, next_offset = await handler.get_all_tenant_points(
+                    collection, metadata=self._source_filter(source), with_vectors=True,
+                    limit=DOCTOR_MAX_POINTS,
+                )
+            except Exception as e:  # noqa: BLE001 - a store failure is a finding, not a crash
+                findings.append(Finding(
+                    code="embedding.store_unavailable", severity="error",
+                    detail=f"Cannot read the points of the source {source.name}: {e}",
+                ))
+            else:
+                if next_offset is not None:
+                    findings.append(Finding(
+                        code="diagnostic.points_truncated", severity="info",
+                        detail=(
+                            f"The point read of the source {source.name} hit the limit "
+                            f"{DOCTOR_MAX_POINTS}; more points exist"
+                        ),
+                        count=DOCTOR_MAX_POINTS,
+                    ))
+                chunk_points = [
+                    point for point in (points or [])
+                    if is_chunk_point((point.payload or {}).get("metadata") or {})
+                ]
+                findings.extend(self._diagnose_embedding_points(
+                    source, chunk_points, expected, embedder_size, embedder, split_enabled, tokenizer,
+                ))
+
+        findings = await run_diagnosis_hook(cat, PHASE_EMBEDDING, source, findings)
+        return PhaseDiagnosis(
+            phase_id=PHASE_EMBEDDING,
+            status="ok" if not findings else "findings",
+            findings=tuple(findings),
+        )
+
+    def _diagnose_embedding_points(
+        self,
+        source: IngestionSource,
+        points: List[Record],
+        expected: int | None,
+        embedder_size: int,
+        embedder,
+        split_enabled: bool,
+        tokenizer: Callable[[str], int],
+    ) -> List[Finding]:
+        """The findings of the text points of a source: presence, vectors, ids, budget and expected count."""
+        findings: List[Finding] = []
+        if not points:
+            findings.append(Finding(
+                code="embedding.points_missing", severity="error",
+                detail=f"No chunk points stored for the source {source.name}",
+            ))
+        else:
+            missing = 0
+            dim_mismatch = 0
+            invalid = 0
+            for point in points:
+                vector = point.vector
+                if not vector:
+                    missing += 1
+                    continue
+                if isinstance(vector, (list, tuple)):
+                    if len(vector) != embedder_size:
+                        dim_mismatch += 1
+                    if all(v == 0 for v in vector) or any(
+                        isinstance(v, float) and (math.isnan(v) or math.isinf(v)) for v in vector
+                    ):
+                        invalid += 1
+                else:
+                    invalid += 1
+            if missing:
+                findings.append(Finding(
+                    code="embedding.vector_missing", severity="error",
+                    detail=f"{missing} points have no vector for the source {source.name}",
+                    count=missing, expected=len(points),
+                ))
+            if dim_mismatch:
+                findings.append(Finding(
+                    code="embedding.vector_dim_mismatch", severity="error",
+                    detail=(
+                        f"{dim_mismatch} points have a vector dimension different from "
+                        f"{embedder_size} for the source {source.name}"
+                    ),
+                    count=dim_mismatch, expected=embedder_size,
+                ))
+            if invalid:
+                findings.append(Finding(
+                    code="embedding.vector_invalid", severity="error",
+                    detail=f"{invalid} points have an invalid vector for the source {source.name}",
+                    count=invalid, expected=len(points),
+                ))
+
+            ids = [point.id for point in points]
+            duplicates = len(ids) - len(set(ids))
+            if duplicates:
+                findings.append(Finding(
+                    code="embedding.duplicate_point_ids", severity="error",
+                    detail=f"{duplicates} duplicate point ids for the source {source.name}",
+                    count=duplicates, expected=len(ids),
+                ))
+
+            budget = getattr(embedder, "max_input_tokens", None)
+            if budget is None and split_enabled:
+                budget = embedder_token_budget()
+            if budget is not None:
+                over = sum(
+                    1 for point in points
+                    if tokenizer(str((point.payload or {}).get("page_content") or "")) > budget
+                )
+                if over:
+                    findings.append(Finding(
+                        code="embedding.chunk_over_budget", severity="warning",
+                        detail=f"{over} points exceed the token budget {budget} for the source {source.name}",
+                        count=over, expected=budget,
+                    ))
+
+        if expected is not None and len(points) != expected:
+            findings.append(Finding(
+                code="embedding.text_points_count_mismatch", severity="warning",
+                detail=(
+                    f"The source {source.name} has {len(points)} text points "
+                    f"but {expected} chunks are expected"
+                ),
+                count=len(points), expected=expected,
+            ))
+        return findings
 
     async def run_embedding(self, source: IngestionSource, cat) -> PhaseResult:
         """The ``embedding`` phase: embed the stored chunks and replace the points of the source with the new ones
