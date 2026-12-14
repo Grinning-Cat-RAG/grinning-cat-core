@@ -22,10 +22,16 @@ from cat.db.cruds.ingestions import IngestionStatus
 from cat.rabbit_hole import chunks, engine
 from cat.rabbit_hole.diagnosis import (
     DOCTOR_BOILERPLATE_RATIO,
+    DOCTOR_LEXICAL_DIVERSITY_MIN,
     DOCTOR_MARKUP_RATIO,
+    DOCTOR_MAX_PAIRWISE,
     DOCTOR_MAX_POINTS,
     DOCTOR_MIN_CHARS_PER_PAGE,
+    DOCTOR_MIN_CHUNK_TOKENS,
     DOCTOR_MOJIBAKE_RATIO,
+    DOCTOR_NEAR_DUP_JACCARD,
+    DOCTOR_NON_TEXT_RATIO_MAX,
+    DOCTOR_OVERLAP_TOLERANCE,
     Finding,
     PhaseDiagnosis,
     is_chunk_point,
@@ -178,6 +184,15 @@ _TRUNCATED_RE = re.compile(
 )
 #: Diary warnings that report a parser fallback.
 _FALLBACK_RE = re.compile(r"fallback", re.IGNORECASE)
+#: Sensitive patterns reported by code and count only, never the matched value.
+_SENSITIVE_PATTERNS = (
+    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    re.compile(r"\bpassword\s*=\s*\S+", re.IGNORECASE),
+)
+#: Alphanumeric word tokens (Unicode letters and digits, excluding underscores).
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 def _normalized_lines(text: str) -> set[str]:
@@ -326,6 +341,261 @@ def _diagnose_text_integrity(
             code="parsing.parser_fallback", severity="info",
             detail=f"A diary warning of {source.name} reports a parser fallback: {fallback[0]}",
             count=len(fallback),
+        ))
+
+
+def _page_value(doc: Dict[str, Any]) -> Any:
+    """The page number of a chunk (``page`` or ``page_number`` metadata), or ``None`` when absent."""
+    metadata = doc.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    page = metadata.get("page")
+    if page is not None:
+        return page
+    return metadata.get("page_number")
+
+
+def _normalized_chunk_text(text: str) -> str:
+    """Whitespace-collapsed, lowercased chunk text used for duplicate detection."""
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _word_tokens(text: str) -> List[str]:
+    """The lowercase alphanumeric word tokens of ``text``."""
+    return [token.lower() for token in _WORD_RE.findall(text)]
+
+
+def _shingles(text: str) -> set[tuple[str, ...]]:
+    """The 5-gram token shingles of ``text`` (the whole token tuple when shorter than 5 tokens)."""
+    tokens = _word_tokens(text)
+    if not tokens:
+        return set()
+    if len(tokens) < 5:
+        return {tuple(tokens)}
+    return {tuple(tokens[index:index + 5]) for index in range(len(tokens) - 4)}
+
+
+def _longest_suffix_prefix(previous: str, current: str) -> str:
+    """The longest suffix of ``previous`` that is also a prefix of ``current``."""
+    if not previous or not current:
+        return ""
+    separator = "\x00" if "\x00" not in previous and "\x00" not in current else "\x01"
+    combined = current + separator + previous
+    prefix = [0] * len(combined)
+    for index in range(1, len(combined)):
+        matched = prefix[index - 1]
+        while matched > 0 and combined[index] != combined[matched]:
+            matched = prefix[matched - 1]
+        if combined[index] == combined[matched]:
+            matched += 1
+        prefix[index] = matched
+    length = prefix[-1]
+    return previous[-length:] if length else ""
+
+
+def _percentile(sorted_values: List[int], fraction: float) -> float:
+    """The nearest-rank percentile of a non-empty sorted list of integers."""
+    if not sorted_values:
+        return 0.0
+    index = max(0, min(len(sorted_values) - 1, math.ceil(fraction * len(sorted_values)) - 1))
+    return float(sorted_values[index])
+
+
+def _active_chunk_overlap(cat) -> int | None:
+    """The configured ``chunk_overlap`` of the active chunker, or ``None`` when unavailable."""
+    chunker = getattr(cat, "chunker", None)
+    if chunker is None:
+        return None
+    try:
+        splitter = getattr(chunker, "splitter", None)
+    except Exception:  # noqa: BLE001 - an unavailable chunker disables the overlap check
+        return None
+    overlap = getattr(splitter, "chunk_overlap", None)
+    if isinstance(overlap, bool) or not isinstance(overlap, (int, float)):
+        return None
+    return int(overlap)
+
+
+def _diagnose_chunk_quality(
+    source: IngestionSource,
+    docs: List[Dict[str, Any]],
+    tokenizer: Callable[[str], int],
+    configured_overlap: int | None,
+    findings: List[Finding],
+) -> None:
+    """Append the chunk-quality findings (size, duplicates, near-duplicates, overlap, page mapping)."""
+    texts = [str(doc.get("page_content") or "") for doc in docs]
+    token_counts = [tokenizer(text) for text in texts]
+    pages = [_page_value(doc) for doc in docs]
+
+    small = sum(1 for count in token_counts if count < DOCTOR_MIN_CHUNK_TOKENS)
+    if small:
+        findings.append(Finding(
+            code="parsing.chunk_too_small", severity="warning",
+            detail=(
+                f"{small} of {len(docs)} chunks of {source.name} have fewer than "
+                f"{DOCTOR_MIN_CHUNK_TOKENS} tokens"
+            ),
+            count=small, expected=len(docs),
+        ))
+
+    normalized = [_normalized_chunk_text(text) for text in texts]
+    seen: set[str] = set()
+    duplicates = 0
+    for text in normalized:
+        if not text:
+            continue
+        if text in seen:
+            duplicates += 1
+        else:
+            seen.add(text)
+    if duplicates:
+        findings.append(Finding(
+            code="parsing.chunk_duplicates", severity="warning",
+            detail=f"{duplicates} duplicate chunks found in {source.name}",
+            count=duplicates, expected=len(docs),
+        ))
+
+    shingles = [_shingles(text) for text in texts]
+    pairs = 0
+    near = 0
+    truncated = False
+    for left in range(len(docs)):
+        if not shingles[left]:
+            continue
+        for right in range(left + 1, len(docs)):
+            if not shingles[right]:
+                continue
+            if pairs >= DOCTOR_MAX_PAIRWISE:
+                truncated = True
+                break
+            pairs += 1
+            union = shingles[left] | shingles[right]
+            if union and len(shingles[left] & shingles[right]) / len(union) >= DOCTOR_NEAR_DUP_JACCARD:
+                near += 1
+        if truncated:
+            break
+    if near:
+        findings.append(Finding(
+            code="parsing.chunk_near_duplicates", severity="warning",
+            detail=f"{near} near-duplicate chunk pairs found in {source.name}",
+            count=near, expected=pairs,
+        ))
+    if truncated:
+        findings.append(Finding(
+            code="diagnostic.pairs_truncated", severity="info",
+            detail=(
+                f"The near-duplicate comparison of {source.name} hit the pairwise cap "
+                f"{DOCTOR_MAX_PAIRWISE}"
+            ),
+            count=DOCTOR_MAX_PAIRWISE,
+        ))
+
+    if configured_overlap is not None and len(docs) >= 2:
+        invalid = 0
+        for index in range(1, len(docs)):
+            previous_text = texts[index - 1].strip()
+            current_text = texts[index].strip()
+            if not previous_text or not current_text:
+                continue
+            if normalized[index - 1] == normalized[index]:
+                continue
+            if pages[index - 1] is not None and pages[index] is not None and pages[index - 1] != pages[index]:
+                continue
+            overlap_text = _longest_suffix_prefix(previous_text, current_text)
+            measured = tokenizer(overlap_text) if overlap_text else 0
+            if configured_overlap > 0:
+                differs = (
+                    abs(measured - configured_overlap) / configured_overlap > DOCTOR_OVERLAP_TOLERANCE
+                )
+            else:
+                differs = measured > DOCTOR_OVERLAP_TOLERANCE
+            if differs:
+                invalid += 1
+        if invalid:
+            findings.append(Finding(
+                code="parsing.chunk_overlap_invalid", severity="warning",
+                detail=(
+                    f"{invalid} adjacent chunk pairs of {source.name} have an overlap differing from "
+                    f"the configured {configured_overlap} tokens by more than {DOCTOR_OVERLAP_TOLERANCE}"
+                ),
+                count=invalid, expected=int(configured_overlap),
+            ))
+
+    if any(page is not None for page in pages):
+        unmapped = sum(1 for page in pages if page is None)
+        if unmapped:
+            findings.append(Finding(
+                code="parsing.page_unmapped", severity="warning",
+                detail=f"{unmapped} of {len(docs)} chunks of {source.name} lack page metadata",
+                count=unmapped, expected=len(docs),
+            ))
+
+
+def _diagnose_content_quality(
+    source: IngestionSource,
+    docs: List[Dict[str, Any]],
+    tokenizer: Callable[[str], int],
+    findings: List[Finding],
+) -> None:
+    """Append the content heuristics (lexical diversity, non-text ratio, distribution, sensitive patterns)."""
+    texts = [str(doc.get("page_content") or "") for doc in docs]
+
+    total_tokens = 0
+    unique_tokens: set[str] = set()
+    total_chars = 0
+    non_text_chars = 0
+    sensitive = 0
+    for text in texts:
+        tokens = _word_tokens(text)
+        total_tokens += len(tokens)
+        unique_tokens.update(tokens)
+        total_chars += len(text)
+        non_text_chars += sum(1 for char in text if not char.isalnum())
+        for pattern in _SENSITIVE_PATTERNS:
+            sensitive += sum(1 for _ in pattern.finditer(text))
+
+    if total_tokens and len(unique_tokens) / total_tokens < DOCTOR_LEXICAL_DIVERSITY_MIN:
+        ratio = len(unique_tokens) / total_tokens
+        findings.append(Finding(
+            code="content.low_lexical_diversity", severity="warning",
+            detail=(
+                f"The source {source.name} has a lexical diversity of {ratio:.4f} "
+                f"(below {DOCTOR_LEXICAL_DIVERSITY_MIN})"
+            ),
+            count=len(unique_tokens), expected=total_tokens,
+        ))
+
+    if total_chars and non_text_chars / total_chars > DOCTOR_NON_TEXT_RATIO_MAX:
+        ratio = non_text_chars / total_chars
+        findings.append(Finding(
+            code="content.non_text_ratio", severity="warning",
+            detail=(
+                f"The source {source.name} has a non-text ratio of {ratio:.4f} "
+                f"(above {DOCTOR_NON_TEXT_RATIO_MAX})"
+            ),
+            count=non_text_chars, expected=total_chars,
+        ))
+
+    token_counts = sorted(tokenizer(text) for text in texts)
+    if token_counts:
+        p50 = _percentile(token_counts, 0.50)
+        p95 = _percentile(token_counts, 0.95)
+        if p50 < 10 or p95 > 2 * p50:
+            findings.append(Finding(
+                code="content.chunk_distribution", severity="warning",
+                detail=(
+                    f"The chunk token distribution of {source.name} is skewed: "
+                    f"p50={p50:.1f}, p95={p95:.1f}"
+                ),
+                count=len(token_counts),
+            ))
+
+    if sensitive:
+        findings.append(Finding(
+            code="content.sensitive_pattern", severity="warning",
+            detail=f"{sensitive} sensitive pattern matches found in the source {source.name}",
+            count=sensitive,
         ))
 
 
@@ -1053,11 +1323,11 @@ class RabbitHole:
                 ))
 
             embedder = await cat.lizard.embedder()
+            tokenizer = getattr(embedder, "_estimate_tokens", None) or default_tokenizer
             budget = getattr(embedder, "max_input_tokens", None)
             if budget is None and get_env_bool("CAT_INGESTION_SPLIT_OVERSIZED"):
                 budget = embedder_token_budget()
             if budget is not None:
-                tokenizer = getattr(embedder, "_estimate_tokens", None) or default_tokenizer
                 oversized = sum(
                     1 for doc in docs
                     if tokenizer(str(doc.get("page_content") or "")) > budget
@@ -1068,6 +1338,9 @@ class RabbitHole:
                         detail=f"{oversized} chunks exceed the token budget {budget} for the source {source.name}",
                         count=oversized, expected=budget,
                     ))
+
+            _diagnose_chunk_quality(source, docs, tokenizer, _active_chunk_overlap(cat), findings)
+            _diagnose_content_quality(source, docs, tokenizer, findings)
 
             missing_metadata = sum(
                 1 for doc in docs

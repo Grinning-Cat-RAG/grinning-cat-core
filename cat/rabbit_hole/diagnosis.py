@@ -47,6 +47,18 @@ DOCTOR_MOJIBAKE_RATIO = _env_float("CAT_DOCTOR_MOJIBAKE_RATIO", 0.01)
 DOCTOR_MARKUP_RATIO = _env_float("CAT_DOCTOR_MARKUP_RATIO", 0.02)
 #: The maximum fraction of chunks that may repeat the same normalized line.
 DOCTOR_BOILERPLATE_RATIO = _env_float("CAT_DOCTOR_BOILERPLATE_RATIO", 0.6)
+#: The minimum token count of a chunk before it is flagged as too small.
+DOCTOR_MIN_CHUNK_TOKENS = _env_int("CAT_DOCTOR_MIN_CHUNK_TOKENS", 20)
+#: The 5-gram Jaccard similarity at or above which two chunks are near-duplicates.
+DOCTOR_NEAR_DUP_JACCARD = _env_float("CAT_DOCTOR_NEAR_DUP_JACCARD", 0.9)
+#: The maximum number of chunk pairs compared by the near-duplicate check.
+DOCTOR_MAX_PAIRWISE = _env_int("CAT_DOCTOR_MAX_PAIRWISE", 2000)
+#: The relative tolerance allowed between measured and configured adjacent chunk overlap.
+DOCTOR_OVERLAP_TOLERANCE = _env_float("CAT_DOCTOR_OVERLAP_TOLERANCE", 0.5)
+#: The minimum unique/total token ratio before the source is flagged as low lexical diversity.
+DOCTOR_LEXICAL_DIVERSITY_MIN = _env_float("CAT_DOCTOR_LEXICAL_DIVERSITY_MIN", 0.2)
+#: The maximum non-letter/digit character ratio before the source is flagged as non-text.
+DOCTOR_NON_TEXT_RATIO_MAX = _env_float("CAT_DOCTOR_NON_TEXT_RATIO_MAX", 0.6)
 
 
 @dataclass(frozen=True)

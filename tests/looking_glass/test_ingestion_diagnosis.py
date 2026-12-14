@@ -160,14 +160,30 @@ def _store_image(files, source, index, data=b"img"):
     files.write_file(data, os.path.join(chunks.FOLDER, f"{sha}.img{index}"), folder)
 
 
+_CLEAN_TEXT_A = (
+    "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike "
+    "november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu "
+    "amber bronze copper diamond emerald feldspar garnet hematite ivory jade kyanite lapis "
+    "marble nephrite onyx pearl quartz ruby sapphire topaz umber violet wulfenite xenotime "
+    "yellow zircon"
+)
+_CLEAN_TEXT_B = (
+    "acorn birch cedar dogwood elm fir ginkgo hazel ironwood juniper kauri larch maple "
+    "nutmeg oak pine quince redwood spruce teak ulmus viburnum willow xylem yew zelkova "
+    "aster bluebell crocus daffodil edelweiss foxglove geranium hyacinth iris jasmine "
+    "lavender marigold narcissus orchid peony queen anne rose snowdrop tulip violet "
+    "wisteria yarrow zinnia"
+)
+
+
 def _clean_fixture(embedder=None, plugin_manager=None):
     files = FakeFileManager()
     _store_chunks(
         files,
         SOURCE,
         [
-            _doc("first chunk of clean text. " * 10),
-            _doc("second chunk of clean text. " * 10),
+            _doc(_CLEAN_TEXT_A),
+            _doc(_CLEAN_TEXT_B),
         ],
         images=[{"image_mime_type": "image/png"}],
     )
