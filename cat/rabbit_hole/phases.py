@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterable, List, Literal, Tuple
 
 from cat.db.cruds import settings as crud_settings
 from cat.db.database import DEFAULT_SYSTEM_KEY
+from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis
 from cat.utils import SUFFIX_TO_CRYPT
 
 PHASE_PARSING_CHUNKING = "parsing_chunking"
@@ -81,6 +82,13 @@ class IngestionPhase(ABC):
         """Whether the phase applies to the source; when it does not, the phase is ``skipped`` with the reason."""
         return True, None
 
+    async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the artifacts the phase produced for the source (read-only).
+
+        The default reports ``not_covered``: a phase that does not implement its own diagnosis is never reported as
+        healthy."""
+        return PhaseDiagnosis(phase_id=self.id, status="not_covered")
+
     @abstractmethod
     async def process(self, source: IngestionSource, cat) -> PhaseResult:
         """Run the phase on the source. ``cat`` is the CheshireCat of the agent.
@@ -96,6 +104,23 @@ class IngestionPhase(ABC):
     def display_label(self) -> str:
         """The label shown to the users (the id when the phase has none)."""
         return self.label or self.id.replace("_", " ").capitalize()
+
+
+async def run_diagnosis_hook(
+    cat, phase_id: str, source: IngestionSource, findings: List[Finding]
+) -> List[Finding]:
+    """Let the plugins add findings for artifacts produced outside the phases (read-only).
+
+    The hook receives the findings collected so far as its carrier; a failing hook never hides them: the error is
+    reported as a ``diagnostic.hook_failed`` finding."""
+    try:
+        result = await cat.plugin_manager.execute_hook(
+            "rabbithole_diagnoses_ingestion", findings, source, phase_id, caller=cat,
+        )
+    except Exception as e:  # noqa: BLE001 - a failing diagnostic hook must not hide the findings
+        findings.append(Finding(code="diagnostic.hook_failed", severity="error", detail=str(e)))
+        return findings
+    return result if result is not None else findings
 
 
 class PhaseGraphError(ValueError):
