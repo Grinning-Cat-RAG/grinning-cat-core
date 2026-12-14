@@ -1555,12 +1555,14 @@ class RabbitHole:
                         ))
                     distance = collection_info.get("distance")
                     expected_distance = getattr(getattr(handler, "Distance", None), "COSINE", "Cosine")
-                    if distance is not None and distance != expected_distance:
+                    distance_name = getattr(distance, "value", distance)
+                    expected_distance_name = getattr(expected_distance, "value", expected_distance)
+                    if distance is not None and distance_name != expected_distance_name:
                         findings.append(Finding(
                             code="embedding.collection_metric", severity="warning",
                             detail=(
-                                f"The collection {collection} uses distance {distance!r} "
-                                f"instead of {expected_distance!r}"
+                                f"The collection {collection} uses distance {distance_name!r} "
+                                f"instead of {expected_distance_name!r}"
                             ),
                         ))
 
