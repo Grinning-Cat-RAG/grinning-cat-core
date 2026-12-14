@@ -2,14 +2,18 @@
 
 Pure fakes only: no Redis, no network, no real file manager."""
 import hashlib
+import importlib
 import json
 import os
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.rabbit_hole import chunks
+from cat.rabbit_hole import core as rabbit_core
+from cat.rabbit_hole import diagnosis as diagnosis_module
 from cat.rabbit_hole.core import RabbitHole
 from cat.rabbit_hole.diagnosis import DOCTOR_MAX_POINTS, Finding, PhaseDiagnosis
 from cat.rabbit_hole.phases import (
@@ -631,3 +635,577 @@ async def test_embedding_diagnosis_fires_the_hook_with_the_embedding_phase(monke
     assert extra in diagnosis.findings
     assert manager.calls[0][0] == "rabbithole_diagnoses_ingestion"
     assert manager.calls[0][1][1:] == (SOURCE, "embedding")
+
+
+# --- extended source, text and chunk-quality diagnostics (v1.1) -------------------------------------------------
+
+def _doc_for(text, *, data=b"source bytes", source_name="doc.txt", **extra):
+    metadata = {**_metadata(data, source_name), **extra}
+    return {"page_content": text, "metadata": metadata}
+
+
+def _parsing_cat(docs, *, source=SOURCE, images=(), data=b"source bytes", embedder=None, chunker=None,
+                 plugin_manager=None):
+    files = FakeFileManager()
+    _store_chunks(files, source, list(docs), images=list(images), data=data)
+    for index in range(len(images)):
+        _store_image(files, source, index)
+    cat = FakeCat(files, embedder=embedder, plugin_manager=plugin_manager)
+    if chunker is not None:
+        cat.chunker = chunker
+    return cat
+
+
+def _set_row(monkeypatch, row):
+    async def get_status(agent_id, chat_id, name):
+        return row
+
+    monkeypatch.setattr(crud_ingestions, "get_status", get_status)
+
+
+def _assert_finding(diagnosis, code, severity):
+    finding = _finding(diagnosis, code)
+    assert finding.severity == severity
+    return finding
+
+
+@contextmanager
+def _env_thresholds(monkeypatch, **env):
+    previous = {key: os.environ.get(key) for key in env}
+    for key, value in env.items():
+        monkeypatch.setenv(key, str(value))
+    importlib.reload(diagnosis_module)
+    importlib.reload(rabbit_core)
+    try:
+        yield
+    finally:
+        for key, old in previous.items():
+            if old is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, old)
+        importlib.reload(diagnosis_module)
+        importlib.reload(rabbit_core)
+
+
+class _FailingFileManager(FakeFileManager):
+    def read_file(self, remote_filename, remote_root_dir=None):
+        raise OSError("disk failure")
+
+
+def _chunker(overlap):
+    return SimpleNamespace(splitter=SimpleNamespace(chunk_overlap=overlap))
+
+
+# --- source and text integrity ----------------------------------------------------------------------------------
+
+async def test_io_error_is_reported():
+    files = _FailingFileManager()
+    _store_chunks(files, SOURCE, [_doc_for(_CLEAN_TEXT_A)])
+
+    diagnosis = await _diagnose(FakeCat(files))
+
+    finding = _assert_finding(diagnosis, "parsing.io_error", "error")
+    assert "disk failure" in finding.detail
+    assert finding.count == 2
+
+
+async def test_io_error_is_absent_for_a_clean_source():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.io_error" not in _codes(diagnosis)
+
+
+@pytest.mark.parametrize("content_type", [None, "application/octet-stream"])
+async def test_content_type_missing_is_reported(monkeypatch, content_type):
+    _set_row(monkeypatch, {"type": "file", "content_type": content_type})
+
+    diagnosis = await _diagnose(_clean_fixture())
+
+    _assert_finding(diagnosis, "parsing.content_type_missing", "warning")
+
+
+async def test_content_type_missing_is_absent_with_a_usable_content_type(monkeypatch):
+    _set_row(monkeypatch, {"type": "file", "content_type": "text/plain"})
+
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.content_type_missing" not in _codes(diagnosis)
+
+
+async def test_magic_mismatch_is_reported(monkeypatch):
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.pdf")
+    data = b"not a pdf"
+    _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,
+    )
+
+    diagnosis = await _diagnose(cat, source)
+
+    _assert_finding(diagnosis, "parsing.magic_mismatch", "warning")
+
+
+async def test_magic_mismatch_is_absent_for_a_matching_signature(monkeypatch):
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.pdf")
+    data = b"%PDF-1.4\nhello"
+    _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,
+    )
+
+    diagnosis = await _diagnose(cat, source)
+
+    assert "parsing.magic_mismatch" not in _codes(diagnosis)
+
+
+async def test_magic_mismatch_is_absent_for_an_unknown_extension():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.magic_mismatch" not in _codes(diagnosis)
+
+
+async def test_encrypted_pdf_is_reported(monkeypatch):
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.pdf")
+    data = b"%PDF-1.4\n/Encrypt 5 0 R\n"
+    _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,
+    )
+
+    diagnosis = await _diagnose(cat, source)
+
+    _assert_finding(diagnosis, "parsing.encrypted", "error")
+
+
+async def test_encrypted_is_absent_for_a_plain_pdf(monkeypatch):
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.pdf")
+    data = b"%PDF-1.4\nhello"
+    _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,
+    )
+
+    diagnosis = await _diagnose(cat, source)
+
+    assert "parsing.encrypted" not in _codes(diagnosis)
+
+
+async def test_low_text_yield_is_reported():
+    cat = _parsing_cat([_doc_for("short text")], images=[{"image_mime_type": "image/png"}])
+
+    diagnosis = await _diagnose(cat)
+
+    finding = _assert_finding(diagnosis, "parsing.low_text_yield", "warning")
+    assert finding.expected == 200
+
+
+async def test_low_text_yield_is_absent_with_enough_text_or_without_images():
+    with_image = _parsing_cat([_doc_for(_CLEAN_TEXT_A)], images=[{"image_mime_type": "image/png"}])
+    assert "parsing.low_text_yield" not in _codes(await _diagnose(with_image))
+
+    without_image = _parsing_cat([_doc_for("short text")])
+    assert "parsing.low_text_yield" not in _codes(await _diagnose(without_image))
+
+
+async def test_encoding_damage_is_reported():
+    text = "Ã©" * 20 + " " + _CLEAN_TEXT_A
+
+    diagnosis = await _diagnose(_parsing_cat([_doc_for(text)]))
+
+    _assert_finding(diagnosis, "parsing.encoding_damage", "warning")
+
+
+async def test_encoding_damage_is_absent_for_clean_text():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.encoding_damage" not in _codes(diagnosis)
+
+
+async def test_markup_residue_is_reported():
+    text = "<div><p>hello</p></div>" * 5 + " " + _CLEAN_TEXT_A
+
+    diagnosis = await _diagnose(_parsing_cat([_doc_for(text)]))
+
+    _assert_finding(diagnosis, "parsing.markup_residue", "warning")
+
+
+async def test_markup_residue_is_absent_for_plain_text():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.markup_residue" not in _codes(diagnosis)
+
+
+async def test_boilerplate_is_reported():
+    docs = [
+        _doc_for("Confidential footer line\n" + _CLEAN_TEXT_A),
+        _doc_for("Confidential footer line\n" + _CLEAN_TEXT_B),
+    ]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    finding = _assert_finding(diagnosis, "parsing.boilerplate", "warning")
+    assert (finding.count, finding.expected) == (2, 2)
+
+
+async def test_boilerplate_is_absent_without_a_repeated_line():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.boilerplate" not in _codes(diagnosis)
+
+
+async def test_truncated_warning_is_reported(monkeypatch):
+    _set_row(monkeypatch, {"completed_phases": {"parsing_chunking": {"warnings": [
+        {"code": "truncated", "message": "document truncated at page limit"},
+    ]}}})
+
+    diagnosis = await _diagnose(_clean_fixture())
+
+    _assert_finding(diagnosis, "parsing.truncated", "warning")
+
+
+async def test_truncated_is_absent_for_an_unrelated_warning(monkeypatch):
+    _set_row(monkeypatch, {"completed_phases": {"parsing_chunking": {"warnings": [
+        {"code": "other", "message": "minor issue"},
+    ]}}})
+
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.truncated" not in _codes(diagnosis)
+
+
+async def test_table_flattened_is_reported():
+    text = "a | b | c | d\n1 | 2 | 3 | 4\n" + _CLEAN_TEXT_A
+
+    diagnosis = await _diagnose(_parsing_cat([_doc_for(text)]))
+
+    _assert_finding(diagnosis, "parsing.table_flattened", "info")
+
+
+async def test_table_flattened_is_absent_for_plain_text():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.table_flattened" not in _codes(diagnosis)
+
+
+async def test_language_mixed_is_reported():
+    docs = [
+        _doc_for(_CLEAN_TEXT_A, language="en"),
+        _doc_for(_CLEAN_TEXT_B, language="it"),
+    ]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    _assert_finding(diagnosis, "parsing.language_mixed", "info")
+
+
+async def test_language_mixed_is_absent_for_one_language():
+    docs = [
+        _doc_for(_CLEAN_TEXT_A, language="en"),
+        _doc_for(_CLEAN_TEXT_B, language="en"),
+    ]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    assert "parsing.language_mixed" not in _codes(diagnosis)
+
+
+async def test_parser_fallback_warning_is_reported(monkeypatch):
+    _set_row(monkeypatch, {"completed_phases": {"parsing_chunking": {"warnings": [
+        {"code": "parser_fallback", "message": "used fallback parser"},
+    ]}}})
+
+    diagnosis = await _diagnose(_clean_fixture())
+
+    _assert_finding(diagnosis, "parsing.parser_fallback", "info")
+
+
+async def test_parser_fallback_is_absent_for_an_unrelated_warning(monkeypatch):
+    _set_row(monkeypatch, {"completed_phases": {"parsing_chunking": {"warnings": [
+        {"code": "other", "message": "minor issue"},
+    ]}}})
+
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.parser_fallback" not in _codes(diagnosis)
+
+
+# --- chunk quality and content heuristics -----------------------------------------------------------------------
+
+async def test_chunk_too_small_is_reported():
+    diagnosis = await _diagnose(_parsing_cat([_doc_for("one two three")]))
+
+    finding = _assert_finding(diagnosis, "parsing.chunk_too_small", "warning")
+    assert (finding.count, finding.expected) == (1, 1)
+
+
+async def test_chunk_too_small_is_absent_for_long_chunks():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.chunk_too_small" not in _codes(diagnosis)
+
+
+async def test_chunk_duplicates_are_reported():
+    docs = [_doc_for(_CLEAN_TEXT_A), _doc_for(_CLEAN_TEXT_A)]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    finding = _assert_finding(diagnosis, "parsing.chunk_duplicates", "warning")
+    assert (finding.count, finding.expected) == (1, 2)
+
+
+async def test_chunk_duplicates_are_absent_for_distinct_chunks():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.chunk_duplicates" not in _codes(diagnosis)
+
+
+async def test_chunk_near_duplicates_are_reported():
+    near = _CLEAN_TEXT_A.rsplit(" ", 1)[0] + " omega"
+    docs = [_doc_for(_CLEAN_TEXT_A), _doc_for(near)]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    _assert_finding(diagnosis, "parsing.chunk_near_duplicates", "warning")
+
+
+async def test_chunk_near_duplicates_are_absent_for_distinct_chunks():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.chunk_near_duplicates" not in _codes(diagnosis)
+
+
+async def test_chunk_overlap_invalid_is_reported():
+    docs = [_doc_for(_CLEAN_TEXT_A), _doc_for(_CLEAN_TEXT_B)]
+    cat = _parsing_cat(docs, chunker=_chunker(10))
+
+    diagnosis = await _diagnose(cat)
+
+    finding = _assert_finding(diagnosis, "parsing.chunk_overlap_invalid", "warning")
+    assert finding.expected == 10
+
+
+async def test_chunk_overlap_invalid_is_absent_for_matching_overlap():
+    overlap = "one two three four five six seven eight nine ten"
+    previous = "alpha bravo charlie delta echo foxtrot golf hotel india juliet " + overlap
+    current = overlap + " kilo lima mike november oscar papa quebec romeo sierra tango"
+    cat = _parsing_cat([_doc_for(previous), _doc_for(current)], chunker=_chunker(10))
+
+    diagnosis = await _diagnose(cat)
+
+    assert "parsing.chunk_overlap_invalid" not in _codes(diagnosis)
+
+
+async def test_chunk_overlap_invalid_is_skipped_without_a_chunker():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "parsing.chunk_overlap_invalid" not in _codes(diagnosis)
+
+
+async def test_page_unmapped_is_reported():
+    docs = [_doc_for(_CLEAN_TEXT_A, page=1), _doc_for(_CLEAN_TEXT_B)]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    finding = _assert_finding(diagnosis, "parsing.page_unmapped", "warning")
+    assert (finding.count, finding.expected) == (1, 2)
+
+
+async def test_page_unmapped_is_absent_when_all_chunks_have_pages():
+    docs = [_doc_for(_CLEAN_TEXT_A, page=1), _doc_for(_CLEAN_TEXT_B, page=2)]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    assert "parsing.page_unmapped" not in _codes(diagnosis)
+
+
+async def test_low_lexical_diversity_is_reported():
+    diagnosis = await _diagnose(_parsing_cat([_doc_for("word " * 100)]))
+
+    finding = _assert_finding(diagnosis, "content.low_lexical_diversity", "warning")
+    assert (finding.count, finding.expected) == (1, 100)
+
+
+async def test_low_lexical_diversity_is_absent_for_varied_text():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "content.low_lexical_diversity" not in _codes(diagnosis)
+
+
+async def test_non_text_ratio_is_reported():
+    diagnosis = await _diagnose(_parsing_cat([_doc_for("!@#$%^&*()" * 10)]))
+
+    _assert_finding(diagnosis, "content.non_text_ratio", "warning")
+
+
+async def test_non_text_ratio_is_absent_for_normal_text():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "content.non_text_ratio" not in _codes(diagnosis)
+
+
+@pytest.mark.parametrize("texts", [
+    ["one two three four five", "one two three four five"],
+    [" ".join(f"w{i}" for i in range(10)), " ".join(f"w{i}" for i in range(100))],
+])
+async def test_chunk_distribution_is_reported(texts):
+    docs = [_doc_for(text) for text in texts]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    _assert_finding(diagnosis, "content.chunk_distribution", "warning")
+
+
+async def test_chunk_distribution_is_absent_for_uniform_chunks():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "content.chunk_distribution" not in _codes(diagnosis)
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("contact secret@example.com now", "secret@example.com"),
+    ("-----BEGIN RSA PRIVATE KEY-----", "BEGIN RSA PRIVATE KEY"),
+    ("AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
+    ("password=hunter2", "hunter2"),
+])
+async def test_sensitive_pattern_is_reported_without_the_value(text, secret):
+    diagnosis = await _diagnose(_parsing_cat([_doc_for(text)]))
+
+    finding = _assert_finding(diagnosis, "content.sensitive_pattern", "warning")
+    assert finding.count >= 1
+    assert secret not in finding.detail
+
+
+async def test_sensitive_pattern_is_absent_for_clean_text():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "content.sensitive_pattern" not in _codes(diagnosis)
+
+
+async def test_pairs_truncated_is_reported_when_the_pairwise_cap_is_hit(monkeypatch):
+    docs = [
+        _doc_for(_CLEAN_TEXT_A),
+        _doc_for(_CLEAN_TEXT_B),
+        _doc_for(_CLEAN_TEXT_A.replace("alpha", "omega")),
+    ]
+    cat = _parsing_cat(docs)
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_MAX_PAIRWISE=1):
+        diagnosis = await _diagnose(cat)
+
+    finding = _assert_finding(diagnosis, "diagnostic.pairs_truncated", "info")
+    assert finding.count == 1
+
+
+async def test_pairs_truncated_is_absent_below_the_pairwise_cap():
+    diagnosis = await _diagnose(_clean_fixture())
+
+    assert "diagnostic.pairs_truncated" not in _codes(diagnosis)
+
+
+# --- threshold environment overrides ----------------------------------------------------------------------------
+
+_THRESHOLD_ENV = [
+    ("CAT_DOCTOR_MIN_CHARS_PER_PAGE", "DOCTOR_MIN_CHARS_PER_PAGE", "50", 50),
+    ("CAT_DOCTOR_MOJIBAKE_RATIO", "DOCTOR_MOJIBAKE_RATIO", "0.5", 0.5),
+    ("CAT_DOCTOR_MARKUP_RATIO", "DOCTOR_MARKUP_RATIO", "0.5", 0.5),
+    ("CAT_DOCTOR_BOILERPLATE_RATIO", "DOCTOR_BOILERPLATE_RATIO", "0.5", 0.5),
+    ("CAT_DOCTOR_MIN_CHUNK_TOKENS", "DOCTOR_MIN_CHUNK_TOKENS", "5", 5),
+    ("CAT_DOCTOR_NEAR_DUP_JACCARD", "DOCTOR_NEAR_DUP_JACCARD", "0.5", 0.5),
+    ("CAT_DOCTOR_MAX_PAIRWISE", "DOCTOR_MAX_PAIRWISE", "10", 10),
+    ("CAT_DOCTOR_OVERLAP_TOLERANCE", "DOCTOR_OVERLAP_TOLERANCE", "0.25", 0.25),
+    ("CAT_DOCTOR_LEXICAL_DIVERSITY_MIN", "DOCTOR_LEXICAL_DIVERSITY_MIN", "0.5", 0.5),
+    ("CAT_DOCTOR_NON_TEXT_RATIO_MAX", "DOCTOR_NON_TEXT_RATIO_MAX", "0.5", 0.5),
+]
+
+
+@pytest.mark.parametrize("env_name, attr, value, expected", _THRESHOLD_ENV)
+def test_thresholds_are_env_overridable(monkeypatch, env_name, attr, value, expected):
+    with _env_thresholds(monkeypatch, **{env_name: value}):
+        assert getattr(diagnosis_module, attr) == expected
+
+
+async def test_min_chars_per_page_env_override_suppresses_low_text_yield(monkeypatch):
+    cat = _parsing_cat([_doc_for("short text")], images=[{"image_mime_type": "image/png"}])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_MIN_CHARS_PER_PAGE=1):
+        diagnosis = await _diagnose(cat)
+
+    assert "parsing.low_text_yield" not in _codes(diagnosis)
+
+
+async def test_mojibake_ratio_env_override_suppresses_encoding_damage(monkeypatch):
+    cat = _parsing_cat([_doc_for("Ã©" * 20 + " " + _CLEAN_TEXT_A)])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_MOJIBAKE_RATIO=1.0):
+        diagnosis = await _diagnose(cat)
+
+    assert "parsing.encoding_damage" not in _codes(diagnosis)
+
+
+async def test_markup_ratio_env_override_suppresses_markup_residue(monkeypatch):
+    cat = _parsing_cat([_doc_for("<div><p>hello</p></div>" * 5 + " " + _CLEAN_TEXT_A)])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_MARKUP_RATIO=1.0):
+        diagnosis = await _diagnose(cat)
+
+    assert "parsing.markup_residue" not in _codes(diagnosis)
+
+
+async def test_boilerplate_ratio_env_override_suppresses_boilerplate(monkeypatch):
+    docs = [
+        _doc_for("Confidential footer line\n" + _CLEAN_TEXT_A),
+        _doc_for("Confidential footer line\n" + _CLEAN_TEXT_B),
+    ]
+    cat = _parsing_cat(docs)
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_BOILERPLATE_RATIO=1.0):
+        diagnosis = await _diagnose(cat)
+
+    assert "parsing.boilerplate" not in _codes(diagnosis)
+
+
+async def test_min_chunk_tokens_env_override_suppresses_chunk_too_small(monkeypatch):
+    cat = _parsing_cat([_doc_for("one two three")])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_MIN_CHUNK_TOKENS=1):
+        diagnosis = await _diagnose(cat)
+
+    assert "parsing.chunk_too_small" not in _codes(diagnosis)
+
+
+async def test_near_dup_jaccard_env_override_suppresses_near_duplicates(monkeypatch):
+    near = _CLEAN_TEXT_A.rsplit(" ", 1)[0] + " omega"
+    cat = _parsing_cat([_doc_for(_CLEAN_TEXT_A), _doc_for(near)])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_NEAR_DUP_JACCARD=1.0):
+        diagnosis = await _diagnose(cat)
+
+    assert "parsing.chunk_near_duplicates" not in _codes(diagnosis)
+
+
+async def test_overlap_tolerance_env_override_suppresses_overlap_invalid(monkeypatch):
+    cat = _parsing_cat([_doc_for(_CLEAN_TEXT_A), _doc_for(_CLEAN_TEXT_B)], chunker=_chunker(10))
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_OVERLAP_TOLERANCE=10.0):
+        diagnosis = await _diagnose(cat)
+
+    assert "parsing.chunk_overlap_invalid" not in _codes(diagnosis)
+
+
+async def test_lexical_diversity_min_env_override_suppresses_low_diversity(monkeypatch):
+    cat = _parsing_cat([_doc_for("word " * 100)])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_LEXICAL_DIVERSITY_MIN=0.0):
+        diagnosis = await _diagnose(cat)
+
+    assert "content.low_lexical_diversity" not in _codes(diagnosis)
+
+
+async def test_non_text_ratio_max_env_override_suppresses_non_text_ratio(monkeypatch):
+    cat = _parsing_cat([_doc_for("!@#$%^&*()" * 10)])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_NON_TEXT_RATIO_MAX=1.0):
+        diagnosis = await _diagnose(cat)
+
+    assert "content.non_text_ratio" not in _codes(diagnosis)
