@@ -52,6 +52,14 @@ The current version introduces also the following additional hooks:
 - `before_rabbithole_splits_documents` replaces the removed `before_rabbithole_splits_text`
 - `rabbithole_ingestion_phases`: to add phases to the ingestion of the sources (`cat.rabbit_hole.phases.IngestionPhase`
   subclasses, run after the phases they depend on and again when their settings change)
+- `rabbithole_diagnoses_ingestion`: optional async hook fired by the core phases during a doctor run, so non-phase
+  producers can add findings for artifacts they create; it receives the findings collected so far as its carrier and
+  returns the extended list (no-op by default)
+
+### Ingestion phases:
+- `IngestionPhase.diagnose(source, cat) -> PhaseDiagnosis`: optional read-only method a phase implements to diagnose the
+  artifacts it produces. The default returns `PhaseDiagnosis(phase_id=self.id, status="not_covered")`, so a phase that
+  does not implement it is never reported as healthy.
 
 ### Memory:
 - `before_cat_recalls_memories` replaces the removed `before_cat_recalls_declarative_memories`

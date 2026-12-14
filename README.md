@@ -211,6 +211,12 @@ recorded in its **ingestion state**:
 - `embedding` computes the vectors of the chunks and replaces the points of the source in the vector memory;
 - plugins can add their own phases (the `rabbithole_ingestion_phases` hook), run after the phases they depend on.
 
+Each phase can diagnose the artifacts it produces through the optional read-only `IngestionPhase.diagnose` method,
+which returns a `PhaseDiagnosis` with its findings. The default reports `not_covered`, so the doctor degrades to
+`not_covered` on an old plugin that does not implement it, never reporting it as healthy. Non-phase producers (e.g. a
+plugin that stores extra artifacts alongside a source) contribute findings through the optional
+`rabbithole_diagnoses_ingestion` hook, which receives the findings collected so far and returns the extended list.
+
 A source goes through `uploaded` (`downloading` and `downloaded` for a URL), `processing`, then `completed` or `error`.
 A phase runs again only when needed: a change of the **embedder** re-embeds the kept chunks without parsing the files
 again; a change of the **chunker** (or of the settings of a phase) runs the source again from the parsing. A source
