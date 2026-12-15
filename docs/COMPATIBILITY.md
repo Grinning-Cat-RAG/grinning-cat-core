@@ -60,6 +60,13 @@ The current version introduces also the following additional hooks:
 - `IngestionPhase.diagnose(source, cat) -> PhaseDiagnosis`: optional read-only method a phase implements to diagnose the
   artifacts it produces. The default returns `PhaseDiagnosis(phase_id=self.id, status="not_covered")`, so a phase that
   does not implement it is never reported as healthy.
+- `IngestionPhase.reuse_key(source, cat)` / `IngestionPhase.copy(donor, source, cat)`: optional content-based dedup.
+  The reuse key folds the content hash, content type, phase settings and upstream reuse keys (never the source name),
+  so two sources with identical bytes and settings share it. The engine copies the donor's artifacts instead of
+  processing; an in-flight claim (`ingestion:reuse_lock:<phase>:<key>`) lets one worker process while a concurrent
+  worker stops as `busy` and the automatic resume retries it later (copying the donor once it exists). The donor is
+  registered before the claim is released; a failed phase releases the claim without a donor, and a stale donor is
+  deleted so the phase processes.
 
 ### Doctor diagnostics:
 - The read-only doctor aggregates findings from the phases and the `rabbithole_diagnoses_ingestion` hook. Core owns the

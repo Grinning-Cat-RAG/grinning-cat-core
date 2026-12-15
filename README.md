@@ -211,6 +211,21 @@ recorded in its **ingestion state**:
 - `embedding` computes the vectors of the chunks and replaces the points of the source in the vector memory;
 - plugins can add their own phases (the `rabbithole_ingestion_phases` hook), run after the phases they depend on.
 
+### Content-based dedup
+
+A phase that implements `reuse_key`/`copy` deduplicates identical content: the reuse key is built from the content
+hash, the content type, the phase settings and the upstream reuse keys, never from the source name. Two sources with
+the same bytes and settings therefore share the key, and the second copies the first's artifacts (`phase.copy`)
+instead of processing them again. The built-in `parsing_chunking` and `embedding` phases do this; plugin phases opt
+in by implementing `reuse_key`/`copy` (see their READMEs).
+
+While a worker processes a content key it holds an in-flight claim (`ingestion:reuse_lock:<phase>:<key>`). A
+concurrent worker that finds the claim held stops the phase as `busy` without processing: the source stays in flight
+(`processing` for an upload, `reindexing` for a reindex), no error is recorded, and the automatic resume retries it
+later. On the retry the donor is normally present, so the phase copies the donor's artifacts instead of processing.
+The donor is registered before the claim is released; a failed phase releases the claim without registering a donor,
+and a stale donor is deleted so the phase processes.
+
 Each phase can diagnose the artifacts it produces through the optional read-only `IngestionPhase.diagnose` method,
 which returns a `PhaseDiagnosis` with its findings. The default reports `not_covered`, so the doctor degrades to
 `not_covered` on an old plugin that does not implement it, never reporting it as healthy. Non-phase producers (e.g. a
