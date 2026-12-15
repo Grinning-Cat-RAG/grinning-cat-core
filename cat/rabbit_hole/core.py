@@ -868,7 +868,13 @@ class RabbitHole:
             self._pending_chunks = None
             self._uploading = None
 
-        if row and row["status"] == IngestionStatus.COMPLETED.value:
+        if row and row["status"] in (IngestionStatus.PROCESSING.value, IngestionStatus.REINDEXING.value):
+            # a phase stopped busy: another worker is processing identical content; the resume retries and copies
+            log.info(
+                f"Agent id: {self.cat.agent_key}. Ingestion of {filename} waits: "
+                f"identical content is being processed by another worker"
+            )
+        elif row and row["status"] == IngestionStatus.COMPLETED.value:
             embedding = row["completed_phases"].get(PHASE_EMBEDDING) or {}
             await self._send_notification_message(
                 f"Finished reading {source.name}, I made {embedding.get('processed') or 0} thoughts on it."

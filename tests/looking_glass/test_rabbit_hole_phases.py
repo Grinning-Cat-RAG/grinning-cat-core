@@ -326,6 +326,78 @@ async def test_a_busy_phase_is_not_persisted_as_an_error(cheshire_cat, local_fil
     assert "graph" not in row["completed_phases"]
 
 
+async def test_a_busy_upload_does_not_notify_an_error(cheshire_cat, stray, local_files, monkeypatch):
+    errors, stored = [], []
+
+    class Reusable(IngestionPhase):
+        id = "reusable"
+        depends_on = ("embedding",)
+        processed: list = []
+        copied: list = []
+
+        async def reuse_key(self, source, cat):
+            return "same-content"
+
+        async def copy(self, donor, source, cat):
+            type(self).copied.append((donor.name, source.name))
+            return PhaseResult(status="done", reason=f"copied from {donor.name}")
+
+        async def process(self, source, cat):
+            type(self).processed.append(source.name)
+            return PhaseResult(status="done", reason="processed")
+
+        async def delete(self, source, cat):
+            pass
+
+    async def send_error(message):
+        errors.append(message)
+
+    async def stored_points(self, source, points):
+        stored.append((source, points))
+
+    monkeypatch.setattr(type(stray.notifier), "send_error", lambda self, message: send_error(message))
+    monkeypatch.setattr(RabbitHole, "_stored_points_hook", stored_points)
+    plug(cheshire_cat, monkeypatch, Reusable)
+    source = IngestionSource(cheshire_cat.agent_key, stray.id, "a.txt")
+    async with engine.reuse_lock(Reusable(), "same-content", source):
+        busy = await ingest(cheshire_cat, name="a.txt", chat=stray)
+
+    assert busy["status"] == "processing" and busy["error"] is None
+    assert errors == [] and [call for call in stored if call[1] == []] == []
+    assert Reusable.processed == [] and Reusable.copied == []
+
+    donor = await ingest(cheshire_cat, name="b.txt", chat=stray)
+    assert donor["status"] == "completed" and Reusable.processed == ["b.txt"]
+
+    resumed = await cheshire_cat.rabbit_hole.rerun_source(cheshire_cat, "a.txt", chat_id=stray.id, blocking=False)
+
+    assert resumed["status"] == "completed"
+    assert Reusable.copied == [("b.txt", "a.txt")]
+
+
+async def test_a_real_phase_error_still_notifies_the_error(cheshire_cat, stray, local_files, monkeypatch):
+    errors, stored = [], []
+
+    async def send_error(message):
+        errors.append(message)
+
+    async def stored_points(self, source, points):
+        stored.append((source, points))
+
+    async def failing_parse(self, source, cat):
+        return PhaseResult(status="error", reason="parse failed")
+
+    monkeypatch.setattr(type(stray.notifier), "send_error", lambda self, message: send_error(message))
+    monkeypatch.setattr(RabbitHole, "_stored_points_hook", stored_points)
+    monkeypatch.setattr(RabbitHole, "run_parsing_chunking", failing_parse)
+
+    row = await ingest(cheshire_cat, chat=stray)
+
+    assert row["status"] == "error"
+    assert errors == ["Error processing story.txt: parse failed"]
+    assert stored == [("story.txt", [])]
+
+
 async def test_a_busy_content_claim_leaves_the_source_for_the_resume_to_copy_the_donor(
     cheshire_cat, local_files, monkeypatch,
 ):
