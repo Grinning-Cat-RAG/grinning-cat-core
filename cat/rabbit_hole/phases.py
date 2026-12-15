@@ -65,10 +65,11 @@ class PhaseResult:
       of the phase (``IngestionPhase.not_ready_budget_env`` when set and present in the environment,
       ``IngestionPhase.not_ready_budget_seconds``, or ``CAT_INGESTION_NOT_READY_MAX_SECONDS``);
     - ``skipped``: nothing to do for this source (its dependents are skipped too);
+    - ``busy``: another worker is processing identical content (the source stops and retries later);
     - ``error``: failed (its dependents fail too). An exception raised by the phase is an error.
     """
 
-    status: Literal["done", "not_ready", "skipped", "error"]
+    status: Literal["done", "not_ready", "skipped", "busy", "error"]
     reason: str | None = None
     retry_after: float | None = None
     processed: int | None = None

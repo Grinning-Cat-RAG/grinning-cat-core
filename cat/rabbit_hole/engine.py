@@ -52,9 +52,16 @@ STATE_SKIPPED = "skipped"
 REUSE_DONOR_PREFIX = "ingestion:reuse_donor:"
 REUSE_DONOR_TTL_SECONDS = 90 * 24 * 60 * 60
 
+#: The in-flight claim on a reuse key: one worker processes the content, the others stop as busy and retry later.
+REUSE_LOCK_PREFIX = "ingestion:reuse_lock:"
+
 
 def donor_key(phase: IngestionPhase, reuse_key: str) -> str:
     return f"{REUSE_DONOR_PREFIX}{phase.id}:{reuse_key}"
+
+
+def reuse_lock_key(phase: IngestionPhase, reuse_key: str) -> str:
+    return f"{REUSE_LOCK_PREFIX}{phase.id}:{reuse_key}"
 
 
 class IngestionCanceled(Exception):
@@ -65,6 +72,11 @@ class IngestionCanceled(Exception):
 class LockLost(Exception):
     """The lock of the source expired (e.g. Redis restarted): another worker may own the source now, so this one stops
     at once, without writing or removing anything."""
+
+
+class ReuseBusy(Exception):
+    """Another worker holds the claim on the content reuse key: identical content is being processed, so this worker
+    stops and retries later instead of processing it again."""
 
 
 #: Set by the heartbeat of the lock held in the running task when the lock is lost.
@@ -129,6 +141,53 @@ async def source_lock(source: IngestionSource, blocking: bool = True, wait: floa
             stop.set()
             await task
             _lock_lost.reset(token)
+
+
+@contextlib.asynccontextmanager
+async def reuse_lock(phase: IngestionPhase, reuse_key: str, source: IngestionSource):
+    """Hold the claim on a content reuse key, with a heartbeat renewing it while the body runs.
+
+    Acquisition is non-blocking: ``ReuseBusy`` when another worker holds the claim. ``LockLost`` when the heartbeat
+    finds the claim lost.
+    """
+    timeout = lock_timeout_seconds()
+    lock_cm = crud.distributed_lock(reuse_lock_key(phase, reuse_key), timeout=timeout, blocking_timeout=0.1)
+    try:
+        lock = await lock_cm.__aenter__()
+    except LockError as e:
+        raise ReuseBusy(f"Another worker is processing identical content for {phase.id}") from e
+    stop = asyncio.Event()
+    lost = asyncio.Event()
+    token = _lock_lost.set(lost)
+
+    async def beat():
+        while not stop.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=heartbeat_seconds())
+            if stop.is_set():
+                return
+            try:
+                await lock.extend(timeout, replace_ttl=True)
+            except LockNotOwnedError as e:
+                log.warning(
+                    f"Heartbeat of {phase.id} reuse claim for {source.name}: the lock is lost ({e}), the worker stops"
+                )
+                lost.set()
+                return
+            except Exception as e:  # noqa: BLE001 - a missed beat is retried at the next one
+                log.warning(f"Heartbeat of {phase.id} reuse claim for {source.name} failed: {e}")
+                continue
+
+    task = asyncio.create_task(beat())
+    try:
+        yield lock
+    finally:
+        stop.set()
+        await task
+        _lock_lost.reset(token)
+        await lock_cm.__aexit__(None, None, None)
+    if lost.is_set():
+        raise LockLost(f"The reuse claim of {phase.id} for {source.name} is lost")
 
 
 async def agent_exists(agent_id: str) -> bool:
@@ -279,33 +338,58 @@ async def _reuse_key_for(phase, source, cat, reuse_keys: Dict[str, str | None], 
     return reuse_keys[phase.id]
 
 
+async def _copy_from_donor(phase: IngestionPhase, entry: str, source: IngestionSource, cat) -> PhaseResult | None:
+    """Copy the donor recorded under ``entry`` for the source, or None when there is no usable donor.
+
+    A stale donor is deleted; any other dedup failure is only logged, so the phase falls through to ``process``."""
+    donor = await _read_donor(entry)
+    if donor is None or _same_source(donor, source):
+        return None
+    try:
+        return await phase.copy(donor, source, cat)
+    except ReuseStale:
+        await _delete_donor(entry)
+        return None
+    except Exception as e:  # noqa: BLE001 - the dedup is an optimization, never a failure of the phase
+        log.warning(f"Agent id: {source.agent_id}. {phase.id} reuse skipped for {source.name}: {e}")
+        return None
+
+
 async def run_phase(phase: IngestionPhase, source: IngestionSource, cat, reuse_keys=None, by_id=None) -> PhaseResult:
     """Run a phase, copying another source's artifacts when it can; any dedup failure falls through to ``process``.
 
     ``reuse_keys`` and ``by_id`` are the memo and the graph of phases of a run: shared across the phases, they let a
-    phase fold in the reuse keys of the phases it depends on. A phase with no ``reuse_key`` (the default) just runs."""
+    phase fold in the reuse keys of the phases it depends on. A phase with no ``reuse_key`` (the default) just runs.
+
+    When the content key is set, the worker claims it before processing: another worker holding the claim makes this
+    one return ``busy`` without processing, and the donor is registered before the claim is released."""
     reuse_keys = {} if reuse_keys is None else reuse_keys
     by_id = {phase.id: phase} if by_id is None else by_id
     key = None
     try:
         key = await _reuse_key_for(phase, source, cat, reuse_keys, by_id)
-        if key:
-            entry = donor_key(phase, key)
-            donor = await _read_donor(entry)
-            if donor is not None and not _same_source(donor, source):
-                try:
-                    copied = await phase.copy(donor, source, cat)
-                except ReuseStale:
-                    await _delete_donor(entry)
-                    copied = None
-                if copied is not None:
-                    return copied
     except Exception as e:  # noqa: BLE001 - the dedup is an optimization, never a failure of the phase
         log.warning(f"Agent id: {source.agent_id}. {phase.id} reuse skipped for {source.name}: {e}")
-    result = await _run_phase(phase, source, cat)
-    if key and result.status == "done":
-        await _register_donor(donor_key(phase, key), source)
-    return result
+    if key:
+        entry = donor_key(phase, key)
+        copied = await _copy_from_donor(phase, entry, source, cat)
+        if copied is not None:
+            return copied
+        try:
+            async with reuse_lock(phase, key, source):
+                copied = await _copy_from_donor(phase, entry, source, cat)
+                if copied is not None:
+                    return copied
+                result = await _run_phase(phase, source, cat)
+                if result.status == "done":
+                    lost = _lock_lost.get()
+                    if lost is not None and lost.is_set():
+                        raise LockLost(f"The reuse claim of {phase.id} for {source.name} is lost")
+                    await _register_donor(entry, source)
+                return result
+        except ReuseBusy:
+            return PhaseResult(status="busy", reason="another worker is processing identical content")
+    return await _run_phase(phase, source, cat)
 
 
 async def _stored_points(cat, source: IngestionSource) -> int | None:
@@ -540,7 +624,8 @@ async def delete_source(rabbit_hole, cat, source: IngestionSource) -> None:
 
 
 __all__ = [
-    "BOOT_ID", "OWNER", "IngestionCanceled", "LockError", "LockLost", "agent_exists", "collect_phases",
-    "delete_source", "donor_key", "forget_phase_donors", "purge_source_artifacts", "run_phase",
-    "heartbeat_seconds", "lock_timeout_seconds", "run_phases", "source_lock", "store_grounded_freshness",
+    "BOOT_ID", "OWNER", "IngestionCanceled", "LockError", "LockLost", "REUSE_LOCK_PREFIX", "ReuseBusy",
+    "agent_exists", "collect_phases", "delete_source", "donor_key", "forget_phase_donors",
+    "purge_source_artifacts", "reuse_lock", "reuse_lock_key", "run_phase", "heartbeat_seconds",
+    "lock_timeout_seconds", "run_phases", "source_lock", "store_grounded_freshness",
 ]
