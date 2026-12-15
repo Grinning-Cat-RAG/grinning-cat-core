@@ -8,7 +8,9 @@
 #   - core plugins: scripts/install_plugin_requirements.py (each plugin's pyproject.toml compiled against the root
 #     uv.lock) + scripts/hash_plugin_requirements.py, so the plugins take the fast path at runtime;
 #   - migrations applied at startup by docker/entrypoint.sh.
-# On top of it, the NLP stack (spaCy + NLTK and their models) needed by plugins like grinning-cat-plus.
+# On top of it, the NLP stack (spaCy + NLTK and their models) needed by plugins like grinning-cat-plus,
+# and the YOLOX layout model used by unstructured's hi_res PDF strategy (pre-cached so the first parse
+# never downloads it on the request path).
 #
 # Hardening applied:
 #   1. MULTI-STAGE: compilers & dev-headers (build-essential, libmagic-dev) live
@@ -211,6 +213,19 @@ COPY --chown=nonroot:nonroot --chmod=755 ./docker/entrypoint.sh ./docker/entrypo
 # the copied CONTENTS. The app writes top-level files in /app at runtime
 # (.pod_id, .welcome, dormouse/, creates data/), so own /app itself too.
 RUN chown nonroot:nonroot /app
+
+# Pre-cache the YOLOX layout model used by unstructured's hi_res PDF strategy.
+# unstructured_inference.utils.download_if_needed_and_get_local_path checks
+# os.path.join("unstructuredio/yolo_x_layout", "yolox_l0.05.onnx") relative to
+# the working directory (/app) before falling back to a Hugging Face Hub
+# download. Baking the file here keeps the first hi_res parse from downloading
+# ~207 MB on the request path, which blocks the uvicorn worker healthcheck and
+# gets the worker killed. The sha256 is the Hugging Face LFS etag.
+RUN mkdir -p /app/unstructuredio/yolo_x_layout && \
+    curl -fsSL --retry 3 -o /app/unstructuredio/yolo_x_layout/yolox_l0.05.onnx \
+        https://huggingface.co/unstructuredio/yolo_x_layout/resolve/main/yolox_l0.05.onnx && \
+    echo "134301ca94fb0df8027be9a6dad1908fe6218af8ffa4d34f0819c7c2226195f3  /app/unstructuredio/yolo_x_layout/yolox_l0.05.onnx" | sha256sum -c - && \
+    chown -R nonroot:nonroot /app/unstructuredio
 
 # Drop privileges for the runtime process and everything it spawns.
 # `nonroot` (uid/gid 65532) is the pre-provisioned unprivileged user shipped by
