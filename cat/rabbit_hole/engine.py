@@ -436,7 +436,9 @@ async def run_phases(rabbit_hole, cat, source: IngestionSource, *, reindexing: b
     """Run the stale phases of the source (the lock of the source must be held) and write its final state.
 
     With ``reindexing`` the source is marked ``reindexing`` while its phases run (a full in-place reindex, e.g.
-    ``RabbitHole.reingest_source``), and back to ``completed``/``error`` when they end.
+    ``RabbitHole.reingest_source``), and back to ``completed``/``error`` when they end. When a phase stops ``busy``
+    (another worker is processing identical content) the row is left in flight (``processing``/``reindexing``) for the
+    resume to retry.
 
     Returns the final row, or None when the row does not exist anymore (the source was deleted meanwhile).
     """
@@ -481,14 +483,15 @@ async def run_phases(rabbit_hole, cat, source: IngestionSource, *, reindexing: b
         if not _has_work(ordered, tags, diary):
             return row  # nothing changed: nothing is written (the periodic checks run on every finished source)
     try:
-        await _run_ordered(ordered, tags, diary, ran, source, cat, write, record, reindexing=reindexing)
-        # the error of the source is the one of its first failed phase in execution order: the cause, not the
-        # dependents failing after it
-        errors = [diary[p.id] for p in ordered if diary.get(p.id, {}).get("state") == STATE_ERROR]
-        if errors:
-            await write(status=IngestionStatus.ERROR, phase=None, owner=None, error=errors[0].get("reason"))
-        else:
-            await write(status=IngestionStatus.COMPLETED, phase=None, owner=None, error=None)
+        busy = await _run_ordered(ordered, tags, diary, ran, source, cat, write, record, reindexing=reindexing)
+        if not busy:
+            # the error of the source is the one of its first failed phase in execution order: the cause, not the
+            # dependents failing after it
+            errors = [diary[p.id] for p in ordered if diary.get(p.id, {}).get("state") == STATE_ERROR]
+            if errors:
+                await write(status=IngestionStatus.ERROR, phase=None, owner=None, error=errors[0].get("reason"))
+            else:
+                await write(status=IngestionStatus.COMPLETED, phase=None, owner=None, error=None)
     except IngestionCanceled:
         # the source is gone meanwhile (its agent, its chat or its row deleted): everything its phases produced goes,
         # of this run and of the previous ones, as in a deletion (the deletions are idempotent: its folder and points
@@ -536,8 +539,11 @@ async def _phase_metadata(phase: IngestionPhase, cat) -> Dict:
     return {}
 
 
-async def _run_ordered(ordered, tags, diary, ran, source, cat, write, record, *, reindexing: bool = False) -> None:
-    """Run the stale phases in order, recording each one when it ends (``diary`` and ``ran`` are updated)."""
+async def _run_ordered(ordered, tags, diary, ran, source, cat, write, record, *, reindexing: bool = False) -> bool:
+    """Run the stale phases in order, recording each one when it ends (``diary`` and ``ran`` are updated).
+
+    Returns True when a phase stopped ``busy``: no diary entry is written for it and the later phases do not run, so
+    the row stays in flight for the resume to retry."""
     await write(
         status=IngestionStatus.REINDEXING if reindexing else IngestionStatus.PROCESSING, owner=OWNER, error=None,
     )
@@ -561,10 +567,17 @@ async def _run_ordered(ordered, tags, diary, ran, source, cat, write, record, *,
             result = PhaseResult(status="skipped", reason=reason)
         else:
             result = await run_phase(phase, source, cat, reuse_keys, by_id)
+        if result.status == "busy":
+            log.info(
+                f"Agent id: {source.agent_id}. Phase {phase.id} for {source.name} is busy: "
+                f"{result.reason or 'another worker is processing identical content'}"
+            )
+            return True
         state = {"done": STATE_COMPLETE, "skipped": STATE_SKIPPED}.get(result.status, STATE_ERROR)
         ran.add(phase.id)  # before recording: a cancellation while recording still cleans it up
         diary[phase.id] = _entry(state, tags[phase.id], result)
         await record(phase.id, diary[phase.id])
+    return False
 
 
 async def _delete_phase_artifacts(rabbit_hole, cat, source: IngestionSource, deleted: List[str], persist, phase_ids: set[str] | None = None) -> List[str]:

@@ -10,7 +10,7 @@ from cat.core_plugins.base_plugin.file_managers.custom import LocalFileManager
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds import settings as crud_settings
 from cat.db.database import get_async_db
-from cat.rabbit_hole import RabbitHole, chunks, engine
+from cat.rabbit_hole import RabbitHole, chunks, engine, recovery
 from cat.rabbit_hole.phases import (
     IngestionPhase,
     IngestionSource,
@@ -271,6 +271,100 @@ async def test_the_outcome_of_a_plugin_phase(cheshire_cat, local_files, monkeypa
         assert row["error"] and "summary" not in (row["error"] or "")
     if state == "complete":
         assert diary["graph"].get("warnings") == [{"code": "w"}]
+
+
+async def test_a_busy_phase_leaves_the_source_in_flight_without_a_diary_entry(
+    cheshire_cat, local_files, monkeypatch,
+):
+    extra, dependent = Phase("graph", outcomes=["busy", "done"]), Phase("summary", ("graph",))
+    plug(cheshire_cat, monkeypatch, extra, dependent)
+
+    row = await ingest(cheshire_cat)
+
+    assert row["status"] == "processing" and row["error"] is None and row["phase"] == "graph"
+    assert "graph" not in row["completed_phases"] and "summary" not in row["completed_phases"]
+    assert dependent.calls == 0
+    phases = await engine.collect_phases(await prepared(cheshire_cat), cheshire_cat)
+    tags = await compute_tags(phases, cheshire_cat)
+    assert recovery._needs_attention(row, tags, {p.id: p.depends_on for p in phases})
+
+    resumed = await cheshire_cat.rabbit_hole.rerun_source(cheshire_cat, "story.txt", blocking=False)
+
+    assert resumed["status"] == "completed"
+    assert resumed["completed_phases"]["graph"]["state"] == "complete"
+    assert resumed["completed_phases"]["summary"]["state"] == "complete"
+    assert dependent.calls == 1
+
+
+async def test_a_busy_reindex_leaves_the_source_reindexing_and_the_resume_retries(
+    cheshire_cat, local_files, monkeypatch,
+):
+    extra = Phase("graph", outcomes=["done", "busy", "done"])
+    plug(cheshire_cat, monkeypatch, extra)
+    assert (await ingest(cheshire_cat))["status"] == "completed"
+
+    row = await cheshire_cat.rabbit_hole.reingest_source(cheshire_cat, "story.txt")
+
+    assert row["status"] == "reindexing" and row["error"] is None
+    assert "graph" not in row["completed_phases"]
+    phases = await engine.collect_phases(await prepared(cheshire_cat), cheshire_cat)
+    tags = await compute_tags(phases, cheshire_cat)
+    assert recovery._needs_attention(row, tags, {p.id: p.depends_on for p in phases})
+
+    resumed = await cheshire_cat.rabbit_hole.rerun_source(cheshire_cat, "story.txt", blocking=False)
+
+    assert resumed["status"] == "completed"
+    assert resumed["completed_phases"]["graph"]["state"] == "complete"
+
+
+async def test_a_busy_phase_is_not_persisted_as_an_error(cheshire_cat, local_files, monkeypatch):
+    plug(cheshire_cat, monkeypatch, Phase("graph", outcomes=["busy"]))
+
+    row = await ingest(cheshire_cat)
+
+    assert row["status"] == "processing" and row["error"] is None
+    assert "graph" not in row["completed_phases"]
+
+
+async def test_a_busy_content_claim_leaves_the_source_for_the_resume_to_copy_the_donor(
+    cheshire_cat, local_files, monkeypatch,
+):
+    class Reusable(IngestionPhase):
+        id = "reusable"
+        depends_on = ("embedding",)
+        processed: list = []
+        copied: list = []
+
+        async def reuse_key(self, source, cat):
+            return "same-content"
+
+        async def copy(self, donor, source, cat):
+            type(self).copied.append((donor.name, source.name))
+            return PhaseResult(status="done", reason=f"copied from {donor.name}")
+
+        async def process(self, source, cat):
+            type(self).processed.append(source.name)
+            return PhaseResult(status="done", reason="processed")
+
+        async def delete(self, source, cat):
+            pass
+
+    plug(cheshire_cat, monkeypatch, Reusable)
+    source = IngestionSource(cheshire_cat.agent_key, None, "a.txt")
+    async with engine.reuse_lock(Reusable(), "same-content", source):
+        busy = await ingest(cheshire_cat, name="a.txt")
+
+    assert busy["status"] == "processing" and "reusable" not in busy["completed_phases"]
+    assert Reusable.processed == [] and Reusable.copied == []
+
+    donor = await ingest(cheshire_cat, name="b.txt")
+    assert donor["status"] == "completed" and Reusable.processed == ["b.txt"]
+
+    resumed = await cheshire_cat.rabbit_hole.rerun_source(cheshire_cat, "a.txt", blocking=False)
+
+    assert resumed["status"] == "completed"
+    assert Reusable.processed == ["b.txt"]
+    assert Reusable.copied == [("b.txt", "a.txt")]
 
 
 async def test_a_phase_not_ready_beyond_its_budget_fails(cheshire_cat, local_files, monkeypatch):
