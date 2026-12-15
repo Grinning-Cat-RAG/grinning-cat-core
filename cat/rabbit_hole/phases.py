@@ -25,6 +25,8 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import os
+import re
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -377,7 +379,9 @@ class EmbeddingPhase(IngestionPhase):
         hashes.discard(None)
         if not points or hashes != {file_hash}:
             raise ReuseStale(f"the embedding donor {donor.name} no longer holds these bytes")
-        new_points = [self._copy_point(point, source) for point in points]
+        has_images = any(((point.payload or {}).get("metadata") or {}).get("image") for point in points)
+        images = await self._source_images(source, cat) if has_images else []
+        new_points = [await self._copy_point(point, donor, source, images, cat) for point in points]
         # replace the points of the source: the new ones first, then the old ones go (no moment without the source)
         collection = self.rabbit_hole._collection(source.chat_id)
         old, _ = await handler.get_all_tenant_points(
@@ -407,8 +411,25 @@ class EmbeddingPhase(IngestionPhase):
                 return None
         return next((doc.metadata.get("hash") for doc in docs if doc.metadata.get("hash")), None)
 
-    @staticmethod
-    def _copy_point(point, source: IngestionSource) -> PointStruct:
+    async def _source_images(self, source: IngestionSource, cat) -> List[Dict]:
+        """The extracted images of the source: from the pending chunks of this run, else from the stored chunks."""
+        pending = getattr(self.rabbit_hole, "_pending_chunks", None)
+        if pending and pending[0] == source.name:
+            return list(pending[2] or [])
+        try:
+            _, images = await asyncio.to_thread(
+                chunks.read_chunks, cat.file_manager, source.agent_id, source.chat_id, source.name,
+            )
+        except Exception as e:  # noqa: BLE001 - no stored images: leave the donor's image_file
+            log.warning(
+                f"Agent id: {source.agent_id}. Cannot read the extracted images of {source.name}: {e}"
+            )
+            return []
+        return list(images or [])
+
+    async def _copy_point(
+        self, point, donor: ReuseDonor, source: IngestionSource, images: List[Dict], cat,
+    ) -> PointStruct:
         """A new point with the donor's vector and payload, renamed for the source (a fresh id, source and chat)."""
         data = point.model_dump(exclude={"shard_key", "order_value"})
         new_id = uuid.uuid4().hex
@@ -423,7 +444,71 @@ class EmbeddingPhase(IngestionPhase):
             metadata.pop("chat_id", None)
         payload["metadata"] = metadata
         data["payload"] = payload
-        return PointStruct(**data)
+        new_point = PointStruct(**data)
+        if metadata.get("image"):
+            await self._copy_image_file(new_point, donor, source, images, cat)
+        return new_point
+
+    async def _copy_image_file(
+        self, point: PointStruct, donor: ReuseDonor, source: IngestionSource, images: List[Dict], cat,
+    ) -> None:
+        """Point the copied image point at the source's own image file, saving it when it is a derived file."""
+        payload = point.payload or {}
+        metadata = payload.get("metadata") or {}
+        donor_image_file = metadata.get("image_file")
+        match = (
+            re.search(r"_img_(\d+)_([0-9a-f]{8})(\.[A-Za-z0-9]+)$", donor_image_file)
+            if isinstance(donor_image_file, str) else None
+        )
+        if not isinstance(donor_image_file, str) or donor_image_file == donor.name or match is None:
+            # an uploaded image source (or a URL): the source file itself is the image, no derived file to save
+            metadata["image_file"] = source.name
+        else:
+            new_image_file = self._derived_image_file_name(donor, source, donor_image_file, match)
+            image = self._image_for(match, images)
+            if image is None:
+                log.warning(
+                    f"Agent id: {source.agent_id}. Cannot find the extracted image for {donor_image_file} "
+                    f"of {source.name}: keeping the donor image_file"
+                )
+            else:
+                mime_type = image.get("image_mime_type") or mimetypes.guess_type(new_image_file)[0] or "image/jpeg"
+                await cat.save_file(image["image_bytes"], mime_type, new_image_file, source.chat_id)
+                metadata["image_file"] = new_image_file
+        page_content = payload.get("page_content")
+        if isinstance(page_content, str) and page_content.startswith("[Image] "):
+            payload["page_content"] = f"[Image] {source.name}"
+
+    @staticmethod
+    def _image_stem(name: str) -> str:
+        """The sanitized stem of a source name, as the multimodal plugin names its extracted image files."""
+        stem = os.path.splitext(os.path.basename(name))[0]
+        return re.sub(r"[^a-zA-Z0-9._-]", "_", stem).strip("._") or "image"
+
+    @classmethod
+    def _derived_image_file_name(cls, donor: ReuseDonor, source: IngestionSource, donor_image_file: str, match) -> str:
+        """The donor's derived image file name with the donor's sanitized stem replaced by the source's."""
+        donor_stem = cls._image_stem(donor.name)
+        new_stem = cls._image_stem(source.name)
+        suffix = (
+            donor_image_file[len(donor_stem):]
+            if donor_image_file.startswith(donor_stem)
+            else donor_image_file[match.start():]
+        )
+        return f"{new_stem}{suffix}"
+
+    @staticmethod
+    def _image_for(match, images: List[Dict]) -> Dict | None:
+        """The extracted image at the index in the donor file name, else the one matching its digest."""
+        index = int(match.group(1))
+        digest = match.group(2)
+        if 0 <= index < len(images) and images[index].get("image_bytes"):
+            return images[index]
+        for image in images:
+            data = image.get("image_bytes")
+            if data and hashlib.sha256(data).hexdigest()[:8] == digest:
+                return image
+        return None
 
     async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:
         """Diagnose the stored chunks' embeddings and points of the source (read-only)."""

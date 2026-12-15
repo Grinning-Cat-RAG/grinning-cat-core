@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import hashlib
+import os
 import pytest
 from langchain_core.documents import Document
 
@@ -24,8 +25,8 @@ from cat.db.database import get_async_db
 from cat.looking_glass import CheshireCat
 from cat.rabbit_hole import RabbitHole, chunks, engine
 from cat.rabbit_hole import phases as phases_module
-from cat.rabbit_hole.phases import IngestionSource, ParsingChunkingPhase
-from cat.services.memory.models import VectorMemoryType
+from cat.rabbit_hole.phases import EmbeddingPhase, IngestionSource, ParsingChunkingPhase, ReuseDonor
+from cat.services.memory.models import PointStruct, VectorMemoryType
 
 BYTES = b"the same bytes, parsed once " * 60
 FILE_HASH = hashlib.sha256(BYTES).hexdigest()
@@ -279,3 +280,106 @@ async def test_a_different_embedder_embeds_again(cheshire_cat, files, embeds, em
     assert row["status"] == "completed"
     assert embeds == ["b.txt"], "a different embedder cannot reuse the vectors"
     assert await points_of(cheshire_cat, "b.txt")
+
+
+async def test_the_embedding_copy_saves_the_copies_own_image_files():
+    agent = f"agent-{uuid4().hex}"
+    file_manager = LocalFileManager()
+    image_bytes = b"\xff\xd8\xff\xe0content-reuse-image"
+    digest = hashlib.sha256(image_bytes).hexdigest()[:8]
+    donor_name, copy_name = "donor.pdf", "copy.pdf"
+    donor_image_file = f"donor_img_0_{digest}.jpg"
+    copy_image_file = f"copy_img_0_{digest}.jpg"
+    saved = []
+
+    class FakeVectorHandler:
+        def __init__(self):
+            self.collections = {}
+
+        async def get_all_tenant_points(self, collection_name, metadata=None, with_vectors=True, **kwargs):
+            points = self.collections.get(collection_name, [])
+            if metadata:
+                points = [
+                    point for point in points
+                    if all(
+                        ((point.payload or {}).get("metadata") or {}).get(key) == value
+                        for key, value in metadata.items()
+                    )
+                ]
+            return list(points), None
+
+        async def add_points_to_tenant(self, collection_name, points):
+            self.collections.setdefault(collection_name, []).extend(points)
+
+        async def delete_tenant_points_by_ids(self, collection_name, ids):
+            ids = set(ids)
+            self.collections[collection_name] = [
+                point for point in self.collections.get(collection_name, [])
+                if point.id not in ids
+            ]
+
+    class FakeCat:
+        def __init__(self):
+            self.agent_key = agent
+            self.file_manager = file_manager
+            self.vector_memory_handler = FakeVectorHandler()
+            self.plugin_manager = PassThroughPluginManager()
+
+        async def save_file(self, file_bytes, content_type, source, chat_id=None):
+            saved.append((source, chat_id))
+            folder = agent if chat_id is None else os.path.join(agent, chat_id)
+            file_manager.write_file(file_bytes, source, folder)
+
+    cat = FakeCat()
+    rabbit_hole = RabbitHole()
+    rabbit_hole.cat = cat
+    rabbit_hole.stray = None
+    phase = EmbeddingPhase(rabbit_hole)
+    collection = str(VectorMemoryType.DECLARATIVE)
+    folder = chunks.owner_folder(agent, None)
+
+    # The donor's saved image file and the copy's stored chunks (with the extracted image).
+    file_manager.write_file(image_bytes, donor_image_file, folder)
+    chunks.write_chunks(
+        file_manager, agent, None, copy_name,
+        [Document(page_content="chunk", metadata={"hash": FILE_HASH, "source": copy_name})],
+        [{"image_bytes": image_bytes, "image_mime_type": "image/jpeg"}],
+    )
+    donor_points = [
+        PointStruct(
+            id=uuid4().hex, vector=[0.1] * 4,
+            payload={
+                "page_content": f"[Image] {donor_name}",
+                "metadata": {
+                    "source": donor_name, "hash": FILE_HASH, "image": True, "image_file": donor_image_file,
+                },
+            },
+        ),
+        PointStruct(
+            id=uuid4().hex, vector=[0.2] * 4,
+            payload={
+                "page_content": f"[Image] {donor_name}",
+                "metadata": {
+                    "source": donor_name, "hash": FILE_HASH, "image": True, "image_file": donor_name,
+                },
+            },
+        ),
+    ]
+    cat.vector_memory_handler.collections[collection] = list(donor_points)
+
+    result = await phase.copy(
+        ReuseDonor(agent, None, donor_name), IngestionSource(agent, None, copy_name), cat,
+    )
+
+    assert result is not None and result.status == "done"
+    assert saved == [(copy_image_file, None)], "only the derived image is saved, under the copy's own name"
+    assert file_manager.read_file(copy_image_file, folder) == image_bytes
+    assert file_manager.read_file(donor_image_file, folder) == image_bytes, "the donor's file stays"
+    copy_points, _ = await cat.vector_memory_handler.get_all_tenant_points(
+        collection, metadata={"source": copy_name}, with_vectors=True,
+    )
+    by_file = {point.payload["metadata"]["image_file"]: point for point in copy_points}
+    assert set(by_file) == {copy_image_file, copy_name}
+    assert by_file[copy_image_file].payload["page_content"] == f"[Image] {copy_name}"
+    assert by_file[copy_name].payload["page_content"] == f"[Image] {copy_name}"
+    assert all(point.payload["metadata"]["source"] == copy_name for point in copy_points)
