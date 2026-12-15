@@ -211,6 +211,44 @@ recorded in its **ingestion state**:
 - `embedding` computes the vectors of the chunks and replaces the points of the source in the vector memory;
 - plugins can add their own phases (the `rabbithole_ingestion_phases` hook), run after the phases they depend on.
 
+Each phase can diagnose the artifacts it produces through the optional read-only `IngestionPhase.diagnose` method,
+which returns a `PhaseDiagnosis` with its findings. The default reports `not_covered`, so the doctor degrades to
+`not_covered` on an old plugin that does not implement it, never reporting it as healthy. Non-phase producers (e.g. a
+plugin that stores extra artifacts alongside a source) contribute findings through the optional
+`rabbithole_diagnoses_ingestion` hook, which receives the findings collected so far and returns the extended list.
+
+### Doctor diagnostics
+
+The read-only doctor (`--doctor` in the cat-bulk-actions reindex CLI) asks each phase to diagnose the artifacts it
+produces. Core owns the `parsing.*`, `content.*`, `embedding.*`, `state.*` and `diagnostic.*` families; plugin phases
+own `graph.*`, `catalog.*` and `multimodal.*` (see their READMEs). The extended catalog (v1.1) adds:
+
+- `parsing.*`: `io_error`, `content_type_missing`, `magic_mismatch`, `encrypted`, `low_text_yield`,
+  `encoding_damage`, `markup_residue`, `boilerplate`, `truncated`, `table_flattened`, `language_mixed`,
+  `parser_fallback`, `chunk_too_small`, `chunk_duplicates`, `chunk_near_duplicates`, `chunk_overlap_invalid`,
+  `page_unmapped`
+- `content.*`: `low_lexical_diversity`, `non_text_ratio`, `chunk_distribution`, `sensitive_pattern`
+- `embedding.*`: `mixed_dimensions`, `duplicate_vectors`, `stale_points`, `collection_dim_mismatch`,
+  `collection_metric`
+- `state.*`: `url_download_failed`, `unsupported_mime`, `completed_without_points`, `deleting_stale`,
+  `file_missing`, `duplicate_source`, `orphan_after_delete`, `derived_image_source`, `chunker_drift`,
+  `maintenance_marker`, `vector_transfer_stale`
+- `diagnostic.*`: `pairs_truncated`
+
+Metadata-gated checks: `parsing.language_mixed` is reported only when parser metadata carries more than one
+`language` (no parser metadata → no finding); `parsing.magic_mismatch` checks only known extensions (an unknown
+extension → no finding). `content.sensitive_pattern` reports the code and the match count only, never the matched
+value.
+
+Thresholds are env-overridable (`CAT_DOCTOR_*`): `CAT_DOCTOR_STALE_SECONDS` (default
+`max(3 * CAT_INGESTION_RESUME_INTERVAL_SECONDS, 300)`), `CAT_DOCTOR_NOT_STARTED_SECONDS` (3600),
+`CAT_DOCTOR_DELETING_STALE_SECONDS` (3600), `CAT_DOCTOR_PHASE_TIMEOUT_SECONDS` (120), `CAT_DOCTOR_MAX_POINTS`
+(5000), `CAT_DOCTOR_MIN_CHARS_PER_PAGE` (200), `CAT_DOCTOR_MOJIBAKE_RATIO` (0.01), `CAT_DOCTOR_MARKUP_RATIO`
+(0.02), `CAT_DOCTOR_BOILERPLATE_RATIO` (0.6), `CAT_DOCTOR_MIN_CHUNK_TOKENS` (20), `CAT_DOCTOR_NEAR_DUP_JACCARD`
+(0.9), `CAT_DOCTOR_MAX_PAIRWISE` (2000), `CAT_DOCTOR_OVERLAP_TOLERANCE` (0.5),
+`CAT_DOCTOR_LEXICAL_DIVERSITY_MIN` (0.2), `CAT_DOCTOR_NON_TEXT_RATIO_MAX` (0.6),
+`CAT_DOCTOR_DUP_VECTOR_RATIO` (0.5).
+
 A source goes through `uploaded` (`downloading` and `downloaded` for a URL), `processing`, then `completed` or `error`.
 A phase runs again only when needed: a change of the **embedder** re-embeds the kept chunks without parsing the files
 again; a change of the **chunker** (or of the settings of a phase) runs the source again from the parsing. A source

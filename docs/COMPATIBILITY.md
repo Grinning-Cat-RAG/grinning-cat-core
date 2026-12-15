@@ -52,6 +52,24 @@ The current version introduces also the following additional hooks:
 - `before_rabbithole_splits_documents` replaces the removed `before_rabbithole_splits_text`
 - `rabbithole_ingestion_phases`: to add phases to the ingestion of the sources (`cat.rabbit_hole.phases.IngestionPhase`
   subclasses, run after the phases they depend on and again when their settings change)
+- `rabbithole_diagnoses_ingestion`: optional async hook fired by the core phases during a doctor run, so non-phase
+  producers can add findings for artifacts they create; it receives the findings collected so far as its carrier and
+  returns the extended list (no-op by default)
+
+### Ingestion phases:
+- `IngestionPhase.diagnose(source, cat) -> PhaseDiagnosis`: optional read-only method a phase implements to diagnose the
+  artifacts it produces. The default returns `PhaseDiagnosis(phase_id=self.id, status="not_covered")`, so a phase that
+  does not implement it is never reported as healthy.
+
+### Doctor diagnostics:
+- The read-only doctor aggregates findings from the phases and the `rabbithole_diagnoses_ingestion` hook. Core owns the
+  `parsing.*`, `content.*`, `embedding.*`, `state.*` and `diagnostic.*` families; plugin phases own `graph.*`,
+  `catalog.*` and `multimodal.*`. The extended catalog (v1.1) and the `CAT_DOCTOR_*` thresholds are documented in the
+  core README and in each plugin README.
+- Metadata-gated checks: `parsing.language_mixed` is reported only when parser metadata carries more than one
+  `language` (no parser metadata → no finding); `parsing.magic_mismatch` checks only known extensions (an unknown
+  extension → no finding).
+- `content.sensitive_pattern` findings report only the code and the match count, never the matched value.
 
 ### Memory:
 - `before_cat_recalls_memories` replaces the removed `before_cat_recalls_declarative_memories`

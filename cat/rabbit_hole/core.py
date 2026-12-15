@@ -3,6 +3,7 @@ import asyncio
 import functools
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -19,20 +20,39 @@ from langchain_core.documents.base import Blob, Document
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds.ingestions import IngestionStatus
 from cat.rabbit_hole import chunks, engine
+from cat.rabbit_hole.diagnosis import (
+    DOCTOR_BOILERPLATE_RATIO,
+    DOCTOR_DUP_VECTOR_RATIO,
+    DOCTOR_LEXICAL_DIVERSITY_MIN,
+    DOCTOR_MARKUP_RATIO,
+    DOCTOR_MAX_PAIRWISE,
+    DOCTOR_MAX_POINTS,
+    DOCTOR_MIN_CHARS_PER_PAGE,
+    DOCTOR_MIN_CHUNK_TOKENS,
+    DOCTOR_MOJIBAKE_RATIO,
+    DOCTOR_NEAR_DUP_JACCARD,
+    DOCTOR_NON_TEXT_RATIO_MAX,
+    DOCTOR_OVERLAP_TOLERANCE,
+    Finding,
+    PhaseDiagnosis,
+    is_chunk_point,
+)
 from cat.rabbit_hole.phases import (
     PHASE_EMBEDDING,
     PHASE_METADATA,
+    PHASE_PARSING_CHUNKING,
     IngestionSource,
     PhaseGraphError,
     PhaseResult,
+    run_diagnosis_hook,
 )
-from cat.rabbit_hole.split import embedder_token_budget, split_oversized
+from cat.rabbit_hole.split import default_tokenizer, embedder_token_budget, split_oversized
 from cat.services.factory.embedder import embedding_size
 from cat.core_plugins.base_plugin.parsers import MimeTypeBasedParser
 from cat.env import get_env_bool, get_env_int
 from cat.log import log
 from cat.services.factory.chunker import BaseChunker
-from cat.services.memory.models import PointStruct, VectorMemoryType
+from cat.services.memory.models import PointStruct, Record, VectorMemoryType
 from cat.utils import guess_file_type, is_url as fnc_is_url
 
 # Process-wide semaphore bounding the parsing and embedding phases running at the same time.
@@ -124,6 +144,461 @@ def _strip_image_payload(docs) -> None:
     for doc in docs:
         if isinstance(getattr(doc, "metadata", None), dict):
             walk(doc.metadata)
+
+
+def _has_image_payload(value: Any) -> bool:
+    """Whether ``value`` contains an ``image_base64`` key at any depth (dicts and lists)."""
+    if isinstance(value, dict):
+        if "image_base64" in value:
+            return True
+        return any(_has_image_payload(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_image_payload(item) for item in value)
+    return False
+
+
+#: The leading bytes expected for the file extensions the doctor can verify.
+_MAGIC_SIGNATURES: Dict[str, bytes] = {
+    ".pdf": b"%PDF",
+    ".zip": b"PK\x03\x04",
+    ".docx": b"PK\x03\x04",
+    ".xlsx": b"PK\x03\x04",
+    ".pptx": b"PK\x03\x04",
+    ".odt": b"PK\x03\x04",
+    ".ods": b"PK\x03\x04",
+    ".odp": b"PK\x03\x04",
+    ".epub": b"PK\x03\x04",
+    ".doc": b"\xd0\xcf\x11\xe0",
+    ".xls": b"\xd0\xcf\x11\xe0",
+    ".ppt": b"\xd0\xcf\x11\xe0",
+    ".png": b"\x89PNG",
+    ".jpg": b"\xff\xd8\xff",
+    ".jpeg": b"\xff\xd8\xff",
+}
+#: Replacement characters and common UTF-8-decoded-as-Latin-1 mojibake sequences.
+_MOJIBAKE_RE = re.compile(r"\ufffd|Ã[\x80-\xbf]|â€[\x80-\xbf]?|Â[\x80-\xbf]|ðŸ[\x80-\xbf]")
+#: HTML/XML tags and character entities.
+_MARKUP_RE = re.compile(r"</?[A-Za-z][^>]*>|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9A-Fa-f]+);")
+#: Diary warnings that report truncation, a page/size limit or a timeout.
+_TRUNCATED_RE = re.compile(
+    r"truncat|page[\s_-]*limit|size[\s_-]*limit|max[\s_-]*(?:pages?|size)|timeout|timed[\s_-]*out|time[\s_-]*limit",
+    re.IGNORECASE,
+)
+#: Diary warnings that report a parser fallback.
+_FALLBACK_RE = re.compile(r"fallback", re.IGNORECASE)
+#: Sensitive patterns reported by code and count only, never the matched value.
+_SENSITIVE_PATTERNS = (
+    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    re.compile(r"\bpassword\s*=\s*\S+", re.IGNORECASE),
+)
+#: Alphanumeric word tokens (Unicode letters and digits, excluding underscores).
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _normalized_lines(text: str) -> set[str]:
+    """The non-empty lines of ``text``, whitespace-collapsed and lowercased."""
+    return {
+        re.sub(r"\s+", " ", line).strip().lower()
+        for line in text.splitlines()
+        if line.strip()
+    }
+
+
+def _is_table_like_line(line: str) -> bool:
+    """Whether ``line`` looks like a flattened table row (pipes, tabs or aligned columns)."""
+    if line.count("|") >= 3 or line.count("\t") >= 3:
+        return True
+    return len(re.findall(r"(?<=\S) {2,}(?=\S)", line)) >= 3
+
+
+def _diagnose_source_integrity(
+    source: IngestionSource,
+    source_bytes: bytes | None,
+    row: Dict[str, Any],
+    findings: List[Finding],
+) -> None:
+    """Append the content-type, magic and encryption findings of the source to ``findings``."""
+    content_type = row.get("content_type")
+    if row.get("type") == "file":
+        normalized = (content_type or "").split(";")[0].strip().lower()
+        if not normalized or normalized == "application/octet-stream":
+            findings.append(Finding(
+                code="parsing.content_type_missing", severity="warning",
+                detail=f"The file source {source.name} has no usable content type ({content_type!r})",
+            ))
+    if not source_bytes:
+        return
+    head = source_bytes[:4096]
+    tail = source_bytes[-4096:]
+    extension = os.path.splitext(source.name)[1].lower()
+    expected = _MAGIC_SIGNATURES.get(extension)
+    if expected is not None and not head.startswith(expected):
+        findings.append(Finding(
+            code="parsing.magic_mismatch", severity="warning",
+            detail=f"The bytes of {source.name} do not match the {extension} signature",
+        ))
+    if (head.startswith(b"%PDF") or extension == ".pdf") and (b"/Encrypt" in head or b"/Encrypt" in tail):
+        findings.append(Finding(
+            code="parsing.encrypted", severity="error",
+            detail=f"The PDF source {source.name} is encrypted",
+        ))
+
+
+def _diagnose_text_integrity(
+    source: IngestionSource,
+    docs: List[Dict[str, Any]],
+    images: List[Dict[str, Any]],
+    row: Dict[str, Any],
+    findings: List[Finding],
+) -> None:
+    """Append the text-integrity and diary-warning findings of the source to ``findings``."""
+    texts = [str(doc.get("page_content") or "") for doc in docs]
+    total_chars = sum(len(text) for text in texts)
+
+    if docs and images and total_chars / len(docs) < DOCTOR_MIN_CHARS_PER_PAGE:
+        findings.append(Finding(
+            code="parsing.low_text_yield", severity="warning",
+            detail=(
+                f"The source {source.name} yields {total_chars / len(docs):.1f} chars per document "
+                f"(below {DOCTOR_MIN_CHARS_PER_PAGE}) with {len(images)} extracted images"
+            ),
+            count=int(total_chars / len(docs)), expected=DOCTOR_MIN_CHARS_PER_PAGE,
+        ))
+
+    if total_chars:
+        joined = "".join(texts)
+        damaged = sum(len(match.group(0)) for match in _MOJIBAKE_RE.finditer(joined))
+        ratio = damaged / total_chars
+        if ratio > DOCTOR_MOJIBAKE_RATIO:
+            findings.append(Finding(
+                code="parsing.encoding_damage", severity="warning",
+                detail=f"The source {source.name} has an encoding damage ratio of {ratio:.4f}",
+                count=damaged, expected=total_chars,
+            ))
+        markup = sum(len(match.group(0)) for match in _MARKUP_RE.finditer(joined))
+        ratio = markup / total_chars
+        if ratio > DOCTOR_MARKUP_RATIO:
+            findings.append(Finding(
+                code="parsing.markup_residue", severity="warning",
+                detail=f"The source {source.name} has a markup residue ratio of {ratio:.4f}",
+                count=markup, expected=total_chars,
+            ))
+
+    if len(docs) >= 2:
+        line_chunks: Dict[str, int] = {}
+        for text in texts:
+            for line in _normalized_lines(text):
+                line_chunks[line] = line_chunks.get(line, 0) + 1
+        repeated_line, repeated_count = max(line_chunks.items(), key=lambda item: item[1], default=("", 0))
+        if repeated_count >= 2 and repeated_count > DOCTOR_BOILERPLATE_RATIO * len(docs):
+            findings.append(Finding(
+                code="parsing.boilerplate", severity="warning",
+                detail=(
+                    f"A line is repeated in {repeated_count} of {len(docs)} chunks of {source.name}: "
+                    f"{repeated_line[:80]!r}"
+                ),
+                count=repeated_count, expected=len(docs),
+            ))
+
+    table_lines = sum(
+        1 for text in texts for line in text.splitlines() if _is_table_like_line(line)
+    )
+    if table_lines >= 2:
+        findings.append(Finding(
+            code="parsing.table_flattened", severity="info",
+            detail=f"The source {source.name} has {table_lines} table-like lines",
+            count=table_lines,
+        ))
+
+    languages = set()
+    for doc in docs:
+        metadata = doc.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("language"):
+            languages.add(str(metadata["language"]))
+    if len(languages) > 1:
+        findings.append(Finding(
+            code="parsing.language_mixed", severity="info",
+            detail=f"The source {source.name} carries multiple parser languages: {', '.join(sorted(languages))}",
+        ))
+
+    warnings = crud_ingestions.source_warnings(row) if row else []
+    truncated = []
+    fallback = []
+    for warning in warnings:
+        text = " ".join(str(value) for value in warning.values())
+        if _TRUNCATED_RE.search(text):
+            truncated.append(warning)
+        if _FALLBACK_RE.search(text):
+            fallback.append(warning)
+    if truncated:
+        findings.append(Finding(
+            code="parsing.truncated", severity="warning",
+            detail=f"A diary warning of {source.name} reports truncation or a limit: {truncated[0]}",
+            count=len(truncated),
+        ))
+    if fallback:
+        findings.append(Finding(
+            code="parsing.parser_fallback", severity="info",
+            detail=f"A diary warning of {source.name} reports a parser fallback: {fallback[0]}",
+            count=len(fallback),
+        ))
+
+
+def _page_value(doc: Dict[str, Any]) -> Any:
+    """The page number of a chunk (``page`` or ``page_number`` metadata), or ``None`` when absent."""
+    metadata = doc.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    page = metadata.get("page")
+    if page is not None:
+        return page
+    return metadata.get("page_number")
+
+
+def _normalized_chunk_text(text: str) -> str:
+    """Whitespace-collapsed, lowercased chunk text used for duplicate detection."""
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _word_tokens(text: str) -> List[str]:
+    """The lowercase alphanumeric word tokens of ``text``."""
+    return [token.lower() for token in _WORD_RE.findall(text)]
+
+
+def _shingles(text: str) -> set[tuple[str, ...]]:
+    """The 5-gram token shingles of ``text`` (the whole token tuple when shorter than 5 tokens)."""
+    tokens = _word_tokens(text)
+    if not tokens:
+        return set()
+    if len(tokens) < 5:
+        return {tuple(tokens)}
+    return {tuple(tokens[index:index + 5]) for index in range(len(tokens) - 4)}
+
+
+def _longest_suffix_prefix(previous: str, current: str) -> str:
+    """The longest suffix of ``previous`` that is also a prefix of ``current``."""
+    if not previous or not current:
+        return ""
+    separator = "\x00" if "\x00" not in previous and "\x00" not in current else "\x01"
+    combined = current + separator + previous
+    prefix = [0] * len(combined)
+    for index in range(1, len(combined)):
+        matched = prefix[index - 1]
+        while matched > 0 and combined[index] != combined[matched]:
+            matched = prefix[matched - 1]
+        if combined[index] == combined[matched]:
+            matched += 1
+        prefix[index] = matched
+    length = prefix[-1]
+    return previous[-length:] if length else ""
+
+
+def _percentile(sorted_values: List[int], fraction: float) -> float:
+    """The nearest-rank percentile of a non-empty sorted list of integers."""
+    if not sorted_values:
+        return 0.0
+    index = max(0, min(len(sorted_values) - 1, math.ceil(fraction * len(sorted_values)) - 1))
+    return float(sorted_values[index])
+
+
+def _active_chunk_overlap(cat) -> int | None:
+    """The configured ``chunk_overlap`` of the active chunker, or ``None`` when unavailable."""
+    chunker = getattr(cat, "chunker", None)
+    if chunker is None:
+        return None
+    try:
+        splitter = getattr(chunker, "splitter", None)
+    except Exception:  # noqa: BLE001 - an unavailable chunker disables the overlap check
+        return None
+    overlap = getattr(splitter, "chunk_overlap", None)
+    if isinstance(overlap, bool) or not isinstance(overlap, (int, float)):
+        return None
+    return int(overlap)
+
+
+def _diagnose_chunk_quality(
+    source: IngestionSource,
+    docs: List[Dict[str, Any]],
+    tokenizer: Callable[[str], int],
+    configured_overlap: int | None,
+    findings: List[Finding],
+) -> None:
+    """Append the chunk-quality findings (size, duplicates, near-duplicates, overlap, page mapping)."""
+    texts = [str(doc.get("page_content") or "") for doc in docs]
+    token_counts = [tokenizer(text) for text in texts]
+    pages = [_page_value(doc) for doc in docs]
+
+    small = sum(1 for count in token_counts if count < DOCTOR_MIN_CHUNK_TOKENS)
+    if small:
+        findings.append(Finding(
+            code="parsing.chunk_too_small", severity="warning",
+            detail=(
+                f"{small} of {len(docs)} chunks of {source.name} have fewer than "
+                f"{DOCTOR_MIN_CHUNK_TOKENS} tokens"
+            ),
+            count=small, expected=len(docs),
+        ))
+
+    normalized = [_normalized_chunk_text(text) for text in texts]
+    seen: set[str] = set()
+    duplicates = 0
+    for text in normalized:
+        if not text:
+            continue
+        if text in seen:
+            duplicates += 1
+        else:
+            seen.add(text)
+    if duplicates:
+        findings.append(Finding(
+            code="parsing.chunk_duplicates", severity="warning",
+            detail=f"{duplicates} duplicate chunks found in {source.name}",
+            count=duplicates, expected=len(docs),
+        ))
+
+    shingles = [_shingles(text) for text in texts]
+    pairs = 0
+    near = 0
+    truncated = False
+    for left in range(len(docs)):
+        if not shingles[left]:
+            continue
+        for right in range(left + 1, len(docs)):
+            if not shingles[right]:
+                continue
+            if pairs >= DOCTOR_MAX_PAIRWISE:
+                truncated = True
+                break
+            pairs += 1
+            union = shingles[left] | shingles[right]
+            if union and len(shingles[left] & shingles[right]) / len(union) >= DOCTOR_NEAR_DUP_JACCARD:
+                near += 1
+        if truncated:
+            break
+    if near:
+        findings.append(Finding(
+            code="parsing.chunk_near_duplicates", severity="warning",
+            detail=f"{near} near-duplicate chunk pairs found in {source.name}",
+            count=near, expected=pairs,
+        ))
+    if truncated:
+        findings.append(Finding(
+            code="diagnostic.pairs_truncated", severity="info",
+            detail=(
+                f"The near-duplicate comparison of {source.name} hit the pairwise cap "
+                f"{DOCTOR_MAX_PAIRWISE}"
+            ),
+            count=DOCTOR_MAX_PAIRWISE,
+        ))
+
+    if configured_overlap is not None and len(docs) >= 2:
+        invalid = 0
+        for index in range(1, len(docs)):
+            previous_text = texts[index - 1].strip()
+            current_text = texts[index].strip()
+            if not previous_text or not current_text:
+                continue
+            if normalized[index - 1] == normalized[index]:
+                continue
+            if pages[index - 1] is not None and pages[index] is not None and pages[index - 1] != pages[index]:
+                continue
+            overlap_text = _longest_suffix_prefix(previous_text, current_text)
+            measured = tokenizer(overlap_text) if overlap_text else 0
+            if configured_overlap > 0:
+                differs = (
+                    abs(measured - configured_overlap) / configured_overlap > DOCTOR_OVERLAP_TOLERANCE
+                )
+            else:
+                differs = measured > DOCTOR_OVERLAP_TOLERANCE
+            if differs:
+                invalid += 1
+        if invalid:
+            findings.append(Finding(
+                code="parsing.chunk_overlap_invalid", severity="warning",
+                detail=(
+                    f"{invalid} adjacent chunk pairs of {source.name} have an overlap differing from "
+                    f"the configured {configured_overlap} tokens by more than {DOCTOR_OVERLAP_TOLERANCE}"
+                ),
+                count=invalid, expected=int(configured_overlap),
+            ))
+
+    if any(page is not None for page in pages):
+        unmapped = sum(1 for page in pages if page is None)
+        if unmapped:
+            findings.append(Finding(
+                code="parsing.page_unmapped", severity="warning",
+                detail=f"{unmapped} of {len(docs)} chunks of {source.name} lack page metadata",
+                count=unmapped, expected=len(docs),
+            ))
+
+
+def _diagnose_content_quality(
+    source: IngestionSource,
+    docs: List[Dict[str, Any]],
+    tokenizer: Callable[[str], int],
+    findings: List[Finding],
+) -> None:
+    """Append the content heuristics (lexical diversity, non-text ratio, distribution, sensitive patterns)."""
+    texts = [str(doc.get("page_content") or "") for doc in docs]
+
+    total_tokens = 0
+    unique_tokens: set[str] = set()
+    total_chars = 0
+    non_text_chars = 0
+    sensitive = 0
+    for text in texts:
+        tokens = _word_tokens(text)
+        total_tokens += len(tokens)
+        unique_tokens.update(tokens)
+        total_chars += len(text)
+        non_text_chars += sum(1 for char in text if not char.isalnum())
+        for pattern in _SENSITIVE_PATTERNS:
+            sensitive += sum(1 for _ in pattern.finditer(text))
+
+    if total_tokens and len(unique_tokens) / total_tokens < DOCTOR_LEXICAL_DIVERSITY_MIN:
+        ratio = len(unique_tokens) / total_tokens
+        findings.append(Finding(
+            code="content.low_lexical_diversity", severity="warning",
+            detail=(
+                f"The source {source.name} has a lexical diversity of {ratio:.4f} "
+                f"(below {DOCTOR_LEXICAL_DIVERSITY_MIN})"
+            ),
+            count=len(unique_tokens), expected=total_tokens,
+        ))
+
+    if total_chars and non_text_chars / total_chars > DOCTOR_NON_TEXT_RATIO_MAX:
+        ratio = non_text_chars / total_chars
+        findings.append(Finding(
+            code="content.non_text_ratio", severity="warning",
+            detail=(
+                f"The source {source.name} has a non-text ratio of {ratio:.4f} "
+                f"(above {DOCTOR_NON_TEXT_RATIO_MAX})"
+            ),
+            count=non_text_chars, expected=total_chars,
+        ))
+
+    token_counts = sorted(tokenizer(text) for text in texts)
+    if token_counts:
+        p50 = _percentile(token_counts, 0.50)
+        p95 = _percentile(token_counts, 0.95)
+        if p50 < 10 or p95 > 2 * p50:
+            findings.append(Finding(
+                code="content.chunk_distribution", severity="warning",
+                detail=(
+                    f"The chunk token distribution of {source.name} is skewed: "
+                    f"p50={p50:.1f}, p95={p95:.1f}"
+                ),
+                count=len(token_counts),
+            ))
+
+    if sensitive:
+        findings.append(Finding(
+            code="content.sensitive_pattern", severity="warning",
+            detail=f"{sensitive} sensitive pattern matches found in the source {source.name}",
+            count=sensitive,
+        ))
 
 
 #: Seconds an HTTP deletion waits for an ingestion of the same source to end, before answering 409 (retry later)
@@ -764,6 +1239,497 @@ class RabbitHole:
         await self.cat.plugin_manager.execute_hook(
             "rabbithole_deletes_source_images", source.name, source.chat_id, caller=self._resolve_caller(False),
         )
+
+    async def diagnose_parsing_chunking(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the artifacts of the ``parsing_chunking`` phase for a source (read-only).
+
+        Reads the stored chunks, the source bytes and the extracted images without calling ``read_chunks`` or writing
+        anything; fires the diagnostic hook for non-phase producers and returns the findings."""
+        file_manager = cat.file_manager
+        folder = chunks.owner_folder(source.agent_id, source.chat_id)
+        sha = chunks.source_id(source.name)
+        findings: List[Finding] = []
+        io_errors: List[str] = []
+
+        source_bytes = None
+        source_read_failed = False
+        try:
+            source_bytes = await asyncio.to_thread(
+                chunks.read_source_bytes, file_manager, source.agent_id, source.chat_id, source.name,
+            )
+        except FileNotFoundError:
+            source_bytes = None
+        except OSError as e:
+            source_read_failed = True
+            io_errors.append(f"reading the source bytes: {e}")
+        if source_bytes is None and not source_read_failed:
+            findings.append(Finding(
+                code="parsing.bytes_missing", severity="error",
+                detail=f"The bytes of the source {source.name} are missing",
+            ))
+        elif source_bytes is not None and len(source_bytes) == 0:
+            findings.append(Finding(
+                code="parsing.source_empty", severity="error",
+                detail=f"The stored bytes of the source {source.name} are empty",
+            ))
+
+        row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
+        _diagnose_source_integrity(source, source_bytes, row, findings)
+
+        raw = None
+        chunks_read_failed = False
+        try:
+            raw = await asyncio.to_thread(
+                file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.json"), folder,
+            )
+        except FileNotFoundError:
+            raw = None
+        except OSError as e:
+            chunks_read_failed = True
+            io_errors.append(f"reading the stored chunks: {e}")
+        if raw is None:
+            if not chunks_read_failed:
+                findings.append(Finding(
+                    code="parsing.chunks_missing", severity="error",
+                    detail=f"No chunks stored for the source {source.name}",
+                ))
+            _diagnose_text_integrity(source, [], [], row, findings)
+            if io_errors:
+                findings.append(Finding(
+                    code="parsing.io_error", severity="error",
+                    detail=f"Reading the artifacts of {source.name} failed: {io_errors[0]}",
+                    count=len(io_errors),
+                ))
+            findings = await run_diagnosis_hook(cat, PHASE_PARSING_CHUNKING, source, findings)
+            return PhaseDiagnosis(
+                phase_id=PHASE_PARSING_CHUNKING,
+                status="ok" if not findings else "findings",
+                findings=tuple(findings),
+            )
+
+        payload = json.loads(raw)
+        docs = payload.get("docs") or []
+        images = payload.get("images") or []
+
+        if not docs:
+            findings.append(Finding(
+                code="parsing.no_documents", severity="error",
+                detail=f"No documents stored for the source {source.name}",
+            ))
+        else:
+            empty = sum(1 for doc in docs if not str(doc.get("page_content") or "").strip())
+            if empty:
+                findings.append(Finding(
+                    code="parsing.empty_chunks",
+                    severity="error" if empty == len(docs) else "warning",
+                    detail=f"{empty} of {len(docs)} chunks are empty for the source {source.name}",
+                    count=empty, expected=len(docs),
+                ))
+
+            embedder = await cat.lizard.embedder()
+            tokenizer = getattr(embedder, "_estimate_tokens", None) or default_tokenizer
+            budget = getattr(embedder, "max_input_tokens", None)
+            if budget is None and get_env_bool("CAT_INGESTION_SPLIT_OVERSIZED"):
+                budget = embedder_token_budget()
+            if budget is not None:
+                oversized = sum(
+                    1 for doc in docs
+                    if tokenizer(str(doc.get("page_content") or "")) > budget
+                )
+                if oversized:
+                    findings.append(Finding(
+                        code="parsing.chunk_oversized", severity="warning",
+                        detail=f"{oversized} chunks exceed the token budget {budget} for the source {source.name}",
+                        count=oversized, expected=budget,
+                    ))
+
+            _diagnose_chunk_quality(source, docs, tokenizer, _active_chunk_overlap(cat), findings)
+            _diagnose_content_quality(source, docs, tokenizer, findings)
+
+            missing_metadata = sum(
+                1 for doc in docs
+                if not (doc.get("metadata") or {}).get("source")
+                or not (doc.get("metadata") or {}).get("hash")
+            )
+            if missing_metadata:
+                findings.append(Finding(
+                    code="parsing.metadata_missing", severity="error",
+                    detail=f"{missing_metadata} chunks lack source or hash metadata for the source {source.name}",
+                    count=missing_metadata, expected=len(docs),
+                ))
+
+            leaked = sum(1 for doc in docs if _has_image_payload(doc.get("metadata")))
+            if leaked:
+                findings.append(Finding(
+                    code="parsing.image_payload_leak", severity="error",
+                    detail=f"{leaked} chunks carry image_base64 in their metadata for the source {source.name}",
+                    count=leaked,
+                ))
+
+            stored_hash = next(
+                (
+                    (doc.get("metadata") or {}).get("hash")
+                    for doc in docs
+                    if (doc.get("metadata") or {}).get("hash")
+                ),
+                None,
+            )
+            if source_bytes is not None and stored_hash:
+                actual_hash = hashlib.sha256(source_bytes).hexdigest()
+                if actual_hash != stored_hash:
+                    findings.append(Finding(
+                        code="parsing.hash_drift", severity="warning",
+                        detail=f"The stored hash of the source {source.name} does not match its bytes",
+                    ))
+
+        _diagnose_text_integrity(source, docs, images, row, findings)
+
+        stored_images = None
+        try:
+            stored_images = await asyncio.to_thread(chunks._stored, file_manager, folder, source.name)
+        except FileNotFoundError:
+            stored_images = []
+        except OSError as e:
+            io_errors.append(f"listing the stored images: {e}")
+        if stored_images is not None and len(images) != len(stored_images):
+            findings.append(Finding(
+                code="parsing.image_count_mismatch", severity="error",
+                detail=(
+                    f"The source {source.name} references {len(images)} images but "
+                    f"{len(stored_images)} image files are stored"
+                ),
+                count=len(images), expected=len(stored_images),
+            ))
+
+        missing_images = 0
+        for index in range(len(images)):
+            try:
+                data = await asyncio.to_thread(
+                    file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.img{index}"), folder,
+                )
+            except FileNotFoundError:
+                data = None
+            except OSError as e:
+                io_errors.append(f"reading image {index}: {e}")
+                continue
+            if data is None:
+                missing_images += 1
+        if missing_images:
+            findings.append(Finding(
+                code="parsing.image_file_missing", severity="error",
+                detail=f"{missing_images} referenced image files are missing for the source {source.name}",
+                count=missing_images, expected=len(images),
+            ))
+
+        if io_errors:
+            findings.append(Finding(
+                code="parsing.io_error", severity="error",
+                detail=f"Reading the artifacts of {source.name} failed: {io_errors[0]}",
+                count=len(io_errors),
+            ))
+
+        findings = await run_diagnosis_hook(cat, PHASE_PARSING_CHUNKING, source, findings)
+        return PhaseDiagnosis(
+            phase_id=PHASE_PARSING_CHUNKING,
+            status="ok" if not findings else "findings",
+            findings=tuple(findings),
+        )
+
+    async def diagnose_embedding(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the artifacts of the ``embedding`` phase for a source (read-only).
+
+        Reads the stored chunks (never ``read_chunks``), the active embedder and the source's points without writing
+        anything; fires the diagnostic hook for non-phase producers and returns the findings."""
+        file_manager = cat.file_manager
+        folder = chunks.owner_folder(source.agent_id, source.chat_id)
+        sha = chunks.source_id(source.name)
+        findings: List[Finding] = []
+
+        embedder = await cat.lizard.embedder()
+        embedder_size = await embedding_size(embedder)
+        embedder_name = getattr(embedder, "name", None) or embedder.__class__.__name__
+        split_enabled = get_env_bool("CAT_INGESTION_SPLIT_OVERSIZED")
+        tokenizer = getattr(embedder, "_estimate_tokens", None) or default_tokenizer
+
+        raw = await asyncio.to_thread(
+            file_manager.read_file, os.path.join(chunks.FOLDER, f"{sha}.json"), folder,
+        )
+        expected: int | None = None
+        docs: List[Document] = []
+        if raw is not None:
+            payload = json.loads(raw)
+            docs = [Document(**doc) for doc in (payload.get("docs") or [])]
+            if split_enabled:
+                docs = split_oversized(docs, embedder_token_budget(), tokenizer)
+            expected = len(docs)
+        stored_hash = next(
+            (
+                (doc.metadata or {}).get("hash")
+                for doc in docs
+                if (doc.metadata or {}).get("hash")
+            ),
+            None,
+        )
+
+        row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
+        row_embedder = row.get("embedder_name")
+        if row_embedder and row_embedder != embedder_name:
+            findings.append(Finding(
+                code="embedding.embedder_drift", severity="warning",
+                detail=(
+                    f"The source {source.name} was embedded with {row_embedder!r} "
+                    f"but the active embedder is {embedder_name!r}"
+                ),
+            ))
+
+        collection = self._collection(source.chat_id)
+        handler = cat.vector_memory_handler
+        provider = getattr(handler, "diagnose_source_points", None)
+        if provider is not None:
+            try:
+                raw_findings = await provider(collection, source.name, source.chat_id)
+            except Exception as e:  # noqa: BLE001 - a store failure is a finding, not a crash
+                findings.append(Finding(
+                    code="embedding.store_unavailable", severity="error",
+                    detail=f"Cannot read the points of the source {source.name}: {e}",
+                ))
+            else:
+                for item in raw_findings or []:
+                    if isinstance(item, Finding):
+                        findings.append(item)
+                    else:
+                        findings.append(Finding(
+                            code=item["code"],
+                            severity=item["severity"],
+                            detail=item.get("detail", ""),
+                            count=item.get("count"),
+                            expected=item.get("expected"),
+                        ))
+        else:
+            try:
+                points, next_offset = await handler.get_all_tenant_points(
+                    collection, metadata=self._source_filter(source), with_vectors=True,
+                    limit=DOCTOR_MAX_POINTS,
+                )
+            except Exception as e:  # noqa: BLE001 - a store failure is a finding, not a crash
+                findings.append(Finding(
+                    code="embedding.store_unavailable", severity="error",
+                    detail=f"Cannot read the points of the source {source.name}: {e}",
+                ))
+            else:
+                if next_offset is not None:
+                    findings.append(Finding(
+                        code="diagnostic.points_truncated", severity="info",
+                        detail=(
+                            f"The point read of the source {source.name} hit the limit "
+                            f"{DOCTOR_MAX_POINTS}; more points exist"
+                        ),
+                        count=DOCTOR_MAX_POINTS,
+                    ))
+                chunk_points = [
+                    point for point in (points or [])
+                    if is_chunk_point((point.payload or {}).get("metadata") or {})
+                ]
+                findings.extend(self._diagnose_embedding_points(
+                    source, chunk_points, expected, embedder_size, embedder, split_enabled, tokenizer,
+                    stored_hash,
+                ))
+
+        probe: Callable[[str], Awaitable[Any]] | None = getattr(handler, "diagnose_collection", None)
+        if probe is not None:
+            try:
+                collection_info = await probe(collection)
+            except Exception as e:  # noqa: BLE001 - a store failure is a finding, not a crash
+                findings.append(Finding(
+                    code="embedding.store_unavailable", severity="error",
+                    detail=f"Cannot inspect the collection {collection} of the source {source.name}: {e}",
+                ))
+            else:
+                if collection_info:
+                    dimensions = collection_info.get("dimensions")
+                    if dimensions is not None and dimensions != embedder_size:
+                        findings.append(Finding(
+                            code="embedding.collection_dim_mismatch", severity="error",
+                            detail=(
+                                f"The collection {collection} has dimension {dimensions} "
+                                f"but the active embedder size is {embedder_size}"
+                            ),
+                            count=dimensions, expected=embedder_size,
+                        ))
+                    distance = collection_info.get("distance")
+                    expected_distance = getattr(getattr(handler, "Distance", None), "COSINE", "Cosine")
+                    distance_name = getattr(distance, "value", distance)
+                    expected_distance_name = getattr(expected_distance, "value", expected_distance)
+                    if distance is not None and distance_name != expected_distance_name:
+                        findings.append(Finding(
+                            code="embedding.collection_metric", severity="warning",
+                            detail=(
+                                f"The collection {collection} uses distance {distance_name!r} "
+                                f"instead of {expected_distance_name!r}"
+                            ),
+                        ))
+
+        findings = await run_diagnosis_hook(cat, PHASE_EMBEDDING, source, findings)
+        return PhaseDiagnosis(
+            phase_id=PHASE_EMBEDDING,
+            status="ok" if not findings else "findings",
+            findings=tuple(findings),
+        )
+
+    def _diagnose_embedding_points(
+        self,
+        source: IngestionSource,
+        points: List[Record],
+        expected: int | None,
+        embedder_size: int,
+        embedder,
+        split_enabled: bool,
+        tokenizer: Callable[[str], int],
+        stored_hash: str | None = None,
+    ) -> List[Finding]:
+        """The findings of the text points of a source: presence, vectors, ids, budget and expected count."""
+        findings: List[Finding] = []
+        if not points:
+            findings.append(Finding(
+                code="embedding.points_missing", severity="error",
+                detail=f"No chunk points stored for the source {source.name}",
+            ))
+        else:
+            missing = 0
+            dim_mismatch = 0
+            invalid = 0
+            for point in points:
+                vector = point.vector
+                if not vector:
+                    missing += 1
+                    continue
+                if isinstance(vector, (list, tuple)):
+                    if len(vector) != embedder_size:
+                        dim_mismatch += 1
+                    if all(v == 0 for v in vector) or any(
+                        isinstance(v, float) and (math.isnan(v) or math.isinf(v)) for v in vector
+                    ):
+                        invalid += 1
+                else:
+                    invalid += 1
+            if missing:
+                findings.append(Finding(
+                    code="embedding.vector_missing", severity="error",
+                    detail=f"{missing} points have no vector for the source {source.name}",
+                    count=missing, expected=len(points),
+                ))
+            if dim_mismatch:
+                findings.append(Finding(
+                    code="embedding.vector_dim_mismatch", severity="error",
+                    detail=(
+                        f"{dim_mismatch} points have a vector dimension different from "
+                        f"{embedder_size} for the source {source.name}"
+                    ),
+                    count=dim_mismatch, expected=embedder_size,
+                ))
+            if invalid:
+                findings.append(Finding(
+                    code="embedding.vector_invalid", severity="error",
+                    detail=f"{invalid} points have an invalid vector for the source {source.name}",
+                    count=invalid, expected=len(points),
+                ))
+
+            ids = [point.id for point in points]
+            duplicates = len(ids) - len(set(ids))
+            if duplicates:
+                findings.append(Finding(
+                    code="embedding.duplicate_point_ids", severity="error",
+                    detail=f"{duplicates} duplicate point ids for the source {source.name}",
+                    count=duplicates, expected=len(ids),
+                ))
+
+            lengths = [
+                len(point.vector) for point in points
+                if isinstance(point.vector, (list, tuple)) and point.vector
+            ]
+            if len(set(lengths)) > 1:
+                length_counts: Dict[int, int] = {}
+                for length in lengths:
+                    length_counts[length] = length_counts.get(length, 0) + 1
+                majority = max(length_counts, key=lambda length: length_counts[length])
+                minority = sum(1 for length in lengths if length != majority)
+                findings.append(Finding(
+                    code="embedding.mixed_dimensions", severity="error",
+                    detail=(
+                        f"The source {source.name} has mixed vector dimensions among its chunk points: "
+                        f"{', '.join(str(length) for length in sorted(length_counts))}"
+                    ),
+                    count=minority, expected=len(lengths),
+                ))
+
+            vector_hashes: Dict[str, int] = {}
+            seen_ids: set[int | str] = set()
+            hashed_points = 0
+            for point in points:
+                if point.id in seen_ids:
+                    continue
+                seen_ids.add(point.id)
+                vector = point.vector
+                if not isinstance(vector, (list, tuple)) or not vector:
+                    continue
+                digest = hashlib.sha256(
+                    json.dumps(list(vector), separators=(",", ":")).encode()
+                ).hexdigest()
+                vector_hashes[digest] = vector_hashes.get(digest, 0) + 1
+                hashed_points += 1
+            duplicate_points = sum(count for count in vector_hashes.values() if count > 1)
+            if hashed_points and duplicate_points / hashed_points > DOCTOR_DUP_VECTOR_RATIO:
+                findings.append(Finding(
+                    code="embedding.duplicate_vectors", severity="warning",
+                    detail=(
+                        f"{duplicate_points} of {hashed_points} chunk points of {source.name} "
+                        f"share identical vectors (ratio above {DOCTOR_DUP_VECTOR_RATIO})"
+                    ),
+                    count=duplicate_points, expected=hashed_points,
+                ))
+
+            if stored_hash:
+                stale = 0
+                for point in points:
+                    metadata = (point.payload or {}).get("metadata") or {}
+                    point_hash = metadata.get("hash")
+                    if point_hash and point_hash != stored_hash:
+                        stale += 1
+                if stale:
+                    findings.append(Finding(
+                        code="embedding.stale_points", severity="error",
+                        detail=(
+                            f"{stale} chunk points of {source.name} carry a hash different from "
+                            f"the stored source hash"
+                        ),
+                        count=stale, expected=len(points),
+                    ))
+
+            budget = getattr(embedder, "max_input_tokens", None)
+            if budget is None and split_enabled:
+                budget = embedder_token_budget()
+            if budget is not None:
+                over = sum(
+                    1 for point in points
+                    if tokenizer(str((point.payload or {}).get("page_content") or "")) > budget
+                )
+                if over:
+                    findings.append(Finding(
+                        code="embedding.chunk_over_budget", severity="warning",
+                        detail=f"{over} points exceed the token budget {budget} for the source {source.name}",
+                        count=over, expected=budget,
+                    ))
+
+        if expected is not None and len(points) != expected:
+            findings.append(Finding(
+                code="embedding.text_points_count_mismatch", severity="warning",
+                detail=(
+                    f"The source {source.name} has {len(points)} text points "
+                    f"but {expected} chunks are expected"
+                ),
+                count=len(points), expected=expected,
+            ))
+        return findings
 
     async def run_embedding(self, source: IngestionSource, cat) -> PhaseResult:
         """The ``embedding`` phase: embed the stored chunks and replace the points of the source with the new ones

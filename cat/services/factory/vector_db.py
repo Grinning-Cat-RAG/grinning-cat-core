@@ -11,6 +11,7 @@ import aiofiles
 import httpx
 from pydantic import ConfigDict
 from qdrant_client import AsyncQdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.http.models import (
     Distance,
     VectorParams,
@@ -421,6 +422,21 @@ class BaseVectorDatabaseHandler(ABC):
         """
         pass
 
+    async def diagnose_collection(self, collection_name: str) -> dict | None:
+        """
+        Read-only probe of a collection for diagnostics.
+
+        Returns ``{points, dimensions, distance, status}`` for an existing collection, or ``None`` when the
+        collection is missing or the handler does not support the probe. Must never create or modify a collection.
+
+        Args:
+            collection_name (str): The name of the collection to inspect.
+
+        Returns:
+            dict | None: The collection summary, or None when unavailable.
+        """
+        return None
+
     @abstractmethod
     async def search_in_tenant(
         self,
@@ -635,6 +651,27 @@ class QdrantHandler(BaseVectorDatabaseHandler):
             return True
 
         return False
+
+    async def diagnose_collection(self, collection_name: str) -> dict | None:
+        """Read-only probe of a collection via ``get_collection`` (never creates it)."""
+        try:
+            info = await self._client.get_collection(collection_name=collection_name)  # type: ignore[attr-defined]
+        except UnexpectedResponse as e:
+            if e.status_code == 404:
+                return None
+            raise
+
+        vectors = info.config.params.vectors
+        if isinstance(vectors, dict):
+            vectors = next(iter(vectors.values()), None)
+        distance = getattr(vectors, "distance", None)
+        status = info.status
+        return {
+            "points": info.points_count,
+            "dimensions": getattr(vectors, "size", None),
+            "distance": getattr(distance, "value", distance),
+            "status": getattr(status, "value", status),
+        }
 
     @staticmethod
     def _get_local_alias(embedder_name: str, collection_name: str) -> str:
