@@ -3,6 +3,7 @@
 import inspect
 
 import pytest
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel
 
 from cat.services.structured_llm import (
@@ -35,12 +36,14 @@ class _FakeNativeLLM:
     def __init__(self, result):
         self._result = result
         self.output_model = None
+        self.inputs = []
 
     def with_structured_output(self, output_model):
         self.output_model = output_model
         return self
 
     async def ainvoke(self, prompt, config=None):
+        self.inputs.append(prompt)
         return self._result
 
 
@@ -100,13 +103,61 @@ async def test_run_fallback_with_dict_schema():
     assert result.text == '{"name": "Ada", "age": 36}'
 
 
-def test_run_signature_has_no_system_prompt():
-    assert set(inspect.signature(StructuredLLM.run).parameters) == {
-        "self",
-        "prompt",
-        "llm",
-        "output_model",
-    }
+async def test_run_native_passes_system_prompt_as_system_message():
+    person = Person(name="Ada", age=36)
+    llm = _FakeNativeLLM(person)
+
+    await StructuredLLM().run("extract", llm, Person, system_prompt="You are a helpful extractor.")
+
+    assert len(llm.inputs) == 1
+    messages = llm.inputs[0]
+    assert isinstance(messages, list)
+    assert len(messages) == 2
+    assert isinstance(messages[0], SystemMessage)
+    assert messages[0].content == "You are a helpful extractor."
+    assert isinstance(messages[1], HumanMessage)
+    assert messages[1].content == "extract"
+    assert "You are a helpful extractor." not in messages[1].content
+
+
+async def test_run_fallback_passes_system_prompt_as_system_message():
+    llm = _FakeFallbackLLM('{"name": "Ada", "age": 36}')
+
+    await StructuredLLM().run(
+        "extract", llm, Person, system_prompt="You are a helpful extractor."
+    )
+
+    assert len(llm.prompts) == 1
+    messages = llm.prompts[0]
+    assert isinstance(messages, list)
+    assert len(messages) == 2
+    assert isinstance(messages[0], SystemMessage)
+    assert messages[0].content == "You are a helpful extractor."
+    assert isinstance(messages[1], HumanMessage)
+    assert "JSON schema" in messages[1].content
+    assert "extract" in messages[1].content
+    assert "You are a helpful extractor." not in messages[1].content
+
+
+async def test_run_without_system_prompt_keeps_string_prompt():
+    person = Person(name="Ada", age=36)
+    native_llm = _FakeNativeLLM(person)
+    fallback_llm = _FakeFallbackLLM('{"name": "Ada", "age": 36}')
+
+    await StructuredLLM().run("extract", native_llm, Person)
+    await StructuredLLM().run("extract", fallback_llm, Person)
+
+    assert native_llm.inputs == ["extract"]
+    assert isinstance(fallback_llm.prompts[0], str)
+    assert "JSON schema" in fallback_llm.prompts[0]
+    assert "extract" in fallback_llm.prompts[0]
+
+
+def test_run_signature_accepts_system_prompt():
+    params = inspect.signature(StructuredLLM.run).parameters
+
+    assert "system_prompt" in params
+    assert params["system_prompt"].default is None
 
 
 def test_parse_valid_text_with_pydantic_model():

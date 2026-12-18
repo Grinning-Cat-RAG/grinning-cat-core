@@ -1,9 +1,12 @@
 """Shared, stateless structured-output helper for LLM calls.
 
-``StructuredLLM.run(prompt, llm, output_model)`` asks the supplied LLM for structured
-JSON. When the LLM exposes ``with_structured_output`` the native branch is used and any
-failure raises ``StructuredLLMError`` (no silent fallback); otherwise a JSON-schema
-prompt is sent and the reply is parsed/validated by ``StructuredLLM.parse``.
+``StructuredLLM.run(prompt, llm, output_model, system_prompt=None)`` asks the supplied
+LLM for structured JSON. When the LLM exposes ``with_structured_output`` the native
+branch is used and any failure raises ``StructuredLLMError`` (no silent fallback);
+otherwise a JSON-schema prompt is sent and the reply is parsed/validated by
+``StructuredLLM.parse``. The optional ``system_prompt`` is passed as a system message in
+both paths, consistent with CAT's normal LLM calls (``AgenticWorkflowTask.system_prompt``
+/ ``ChatPromptTemplate``).
 
 ``StructuredLLM.parse(text, output_model)`` is the parsing half alone: pydantic models
 go through ``cat.utils.parse_json``, plain dict schemas through ``json.loads`` plus
@@ -19,6 +22,7 @@ from typing import Any
 
 import jsonschema
 from jsonschema import ValidationError
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel
 
@@ -46,24 +50,42 @@ class StructuredLLM:
         prompt: str,
         llm: Any,
         output_model: dict[str, Any] | type[BaseModel],
+        system_prompt: str | None = None,
     ) -> StructuredLLMResult:
         """Run ``llm`` on ``prompt`` and return the structured result for ``output_model``.
 
         Uses the LLM's native ``with_structured_output`` when available; otherwise falls
-        back to a JSON-schema prompt and parses the reply with ``parse``.
+        back to a JSON-schema prompt and parses the reply with ``parse``. When provided,
+        ``system_prompt`` is passed as a system message in both paths, consistent with
+        CAT's normal LLM calls (``AgenticWorkflowTask.system_prompt`` /
+        ``ChatPromptTemplate``).
         """
         if hasattr(llm, "with_structured_output"):
-            return await self._run_native(prompt, llm, output_model)
-        return await self._run_fallback(prompt, llm, output_model)
+            return await self._run_native(prompt, llm, output_model, system_prompt)
+        return await self._run_fallback(prompt, llm, output_model, system_prompt)
 
     @staticmethod
     def _is_pydantic(obj: Any) -> bool:
         return hasattr(obj, "model_json_schema")
 
-    async def _run_native(self, prompt: str, llm: Any, output_model: Any) -> StructuredLLMResult:
+    @staticmethod
+    def _with_system_prompt(prompt: str, system_prompt: str | None) -> str | list[BaseMessage]:
+        if system_prompt:
+            return [SystemMessage(content=system_prompt), HumanMessage(content=prompt)]
+        return prompt
+
+    async def _run_native(
+        self,
+        prompt: str,
+        llm: Any,
+        output_model: Any,
+        system_prompt: str | None = None,
+    ) -> StructuredLLMResult:
         try:
             bounded = llm.with_structured_output(output_model)
-            res = await bounded.ainvoke(prompt, config=RunnableConfig())
+            res = await bounded.ainvoke(
+                self._with_system_prompt(prompt, system_prompt), config=RunnableConfig()
+            )
 
             if hasattr(res, "model_dump_json"):
                 text = res.model_dump_json()
@@ -86,14 +108,22 @@ class StructuredLLM:
 
         return StructuredLLMResult(text=text, model=model)
 
-    async def _run_fallback(self, prompt: str, llm: Any, output_model: Any) -> StructuredLLMResult:
+    async def _run_fallback(
+        self,
+        prompt: str,
+        llm: Any,
+        output_model: Any,
+        system_prompt: str | None = None,
+    ) -> StructuredLLMResult:
         if self._is_pydantic(output_model):
             schema = output_model.model_json_schema()
         else:
             schema = output_model
         full_prompt = self._build_json_prompt(schema, prompt)
 
-        raw = await llm.ainvoke(full_prompt, config=RunnableConfig())
+        raw = await llm.ainvoke(
+            self._with_system_prompt(full_prompt, system_prompt), config=RunnableConfig()
+        )
         text = getattr(raw, "content", str(raw))
 
         return self.parse(text, output_model)
