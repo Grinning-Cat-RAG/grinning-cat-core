@@ -1,6 +1,6 @@
 """Unit tests for the shared StructuredLLM utility (native path + JSON-schema fallback)."""
 
-import sys
+import inspect
 
 import pytest
 from pydantic import BaseModel
@@ -100,13 +100,13 @@ async def test_run_fallback_with_dict_schema():
     assert result.text == '{"name": "Ada", "age": 36}'
 
 
-async def test_run_fallback_dict_schema_skips_validation_without_jsonschema(monkeypatch):
-    monkeypatch.setitem(sys.modules, "jsonschema", None)
-    llm = _FakeFallbackLLM('{"anything": 1}')
-
-    result = await StructuredLLM().run("extract", llm, PERSON_SCHEMA)
-
-    assert result.model == {"anything": 1}
+def test_run_signature_has_no_system_prompt():
+    assert set(inspect.signature(StructuredLLM.run).parameters) == {
+        "self",
+        "prompt",
+        "llm",
+        "output_model",
+    }
 
 
 def test_parse_valid_text_with_pydantic_model():
@@ -136,3 +136,30 @@ def test_parse_schema_mismatch_raises_with_raw_text():
 
     assert exc.value.raw_text == '{"name": "Ada"}'
     assert "Failed to validate LLM output against JSON schema" in str(exc.value)
+
+
+def test_parse_dict_schema_mismatch_raises_with_raw_text():
+    raw = '{"name": "Alice", "age": "thirty"}'
+    with pytest.raises(StructuredLLMError) as exc:
+        StructuredLLM.parse(raw, PERSON_SCHEMA)
+
+    assert exc.value.raw_text == raw
+    assert "validate" in str(exc.value)
+
+
+async def test_run_fallback_dict_schema_mismatch_raises_with_raw_text():
+    raw = '{"name": "Alice", "age": "thirty"}'
+    llm = _FakeFallbackLLM(raw)
+
+    with pytest.raises(StructuredLLMError) as exc:
+        await StructuredLLM().run("extract", llm, PERSON_SCHEMA)
+
+    assert exc.value.raw_text == raw
+
+
+def test_build_json_prompt_has_no_system_prompt():
+    prompt = StructuredLLM._build_json_prompt(PERSON_SCHEMA, "Extract the person")
+
+    assert "Return ONLY a single valid JSON object" in prompt
+    assert '{"type": "object"' in prompt
+    assert "system prompt" not in prompt.lower()

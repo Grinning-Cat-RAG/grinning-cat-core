@@ -1,30 +1,29 @@
 """Shared, stateless structured-output helper for LLM calls.
 
-``StructuredLLM.run(prompt, llm, output_model, system_prompt=None)`` asks the supplied
-LLM for structured JSON. When the LLM exposes ``with_structured_output`` the native
-branch is used and any failure raises ``StructuredLLMError`` (no silent fallback);
-otherwise a JSON-schema prompt is sent and the reply is parsed/validated by
-``StructuredLLM.parse``.
+``StructuredLLM.run(prompt, llm, output_model)`` asks the supplied LLM for structured
+JSON. When the LLM exposes ``with_structured_output`` the native branch is used and any
+failure raises ``StructuredLLMError`` (no silent fallback); otherwise a JSON-schema
+prompt is sent and the reply is parsed/validated by ``StructuredLLM.parse``.
 
 ``StructuredLLM.parse(text, output_model)`` is the parsing half alone: pydantic models
-go through ``cat.utils.parse_json``, plain dict schemas through ``json.loads`` plus an
-optional ``jsonschema.validate`` (``jsonschema`` is a gated optional import, never a
-hard dependency). Both return ``StructuredLLMResult`` (``.text`` raw JSON, ``.model``
-the parsed object) and raise ``StructuredLLMError`` carrying ``.raw_text``.
-
-The module is import-safe: top-level imports are standard library only, every
-third-party import (``langchain_core``, ``jsonschema``, pydantic, ``cat.utils``) is
-lazy inside the function that needs it.
+go through ``cat.utils.parse_json``, plain dict schemas through ``json.loads`` plus
+``jsonschema.validate``. Both return ``StructuredLLMResult`` (``.text`` raw JSON,
+``.model`` the parsed object) and raise ``StructuredLLMError`` carrying ``.raw_text``.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:  # type hint only: nothing third-party is imported at module level
-    from pydantic import BaseModel
+import jsonschema
+from jsonschema import ValidationError
+from langchain_core.runnables import RunnableConfig
+from pydantic import BaseModel
+
+from cat.log import log
+from cat.utils import parse_json
 
 
 class StructuredLLMError(Exception):
@@ -46,21 +45,22 @@ class StructuredLLM:
         self,
         prompt: str,
         llm: Any,
-        output_model: dict[str, Any] | type[BaseModel],  # lazy annotation (future import)
-        system_prompt: str | None = None,
+        output_model: dict[str, Any] | type[BaseModel],
     ) -> StructuredLLMResult:
+        """Run ``llm`` on ``prompt`` and return the structured result for ``output_model``.
+
+        Uses the LLM's native ``with_structured_output`` when available; otherwise falls
+        back to a JSON-schema prompt and parses the reply with ``parse``.
+        """
         if hasattr(llm, "with_structured_output"):
             return await self._run_native(prompt, llm, output_model)
-        return await self._run_fallback(prompt, llm, output_model, system_prompt)
+        return await self._run_fallback(prompt, llm, output_model)
 
     @staticmethod
-    def _is_pydantic(obj) -> bool:
+    def _is_pydantic(obj: Any) -> bool:
         return hasattr(obj, "model_json_schema")
 
     async def _run_native(self, prompt: str, llm: Any, output_model: Any) -> StructuredLLMResult:
-        # lazy import (import-safe rule)
-        from langchain_core.runnables import RunnableConfig
-
         try:
             bounded = llm.with_structured_output(output_model)
             res = await bounded.ainvoke(prompt, config=RunnableConfig())
@@ -77,9 +77,6 @@ class StructuredLLM:
             else:
                 text = str(res)
                 model = None
-                # lazy import (import-safe rule): top level stays stdlib-only
-                from cat.log import log
-
                 log.warning(
                     f"[StructuredLLM] Structured LLM returned non-structured result: {str(res)[:200]}"
                 )
@@ -89,17 +86,12 @@ class StructuredLLM:
 
         return StructuredLLMResult(text=text, model=model)
 
-    async def _run_fallback(
-        self, prompt: str, llm: Any, output_model: Any, system_prompt: str | None
-    ) -> StructuredLLMResult:
-        # lazy import (import-safe rule)
-        from langchain_core.runnables import RunnableConfig
-
+    async def _run_fallback(self, prompt: str, llm: Any, output_model: Any) -> StructuredLLMResult:
         if self._is_pydantic(output_model):
             schema = output_model.model_json_schema()
         else:
             schema = output_model
-        full_prompt = self._build_json_prompt(schema, prompt, system_prompt)
+        full_prompt = self._build_json_prompt(schema, prompt)
 
         raw = await llm.ainvoke(full_prompt, config=RunnableConfig())
         text = getattr(raw, "content", str(raw))
@@ -110,48 +102,23 @@ class StructuredLLM:
     def parse(cls, text: str, output_model: Any) -> StructuredLLMResult:
         """Parse/validate ``text`` into ``output_model`` (pydantic model or dict schema)."""
         try:
-            import jsonschema  # gated: skip schema validation where unavailable
-            from jsonschema import exceptions as jsonschema_exceptions
-        except ImportError:
-            jsonschema = None
-            jsonschema_exceptions = None
-        try:
-            from cat.utils import parse_json
-        except ImportError:
-            # cat.utils not importable (e.g. standalone QA harness): fall back to plain json.
-            parse_json = None
-
-        try:
             if cls._is_pydantic(output_model):
-                if parse_json is not None:
-                    model = parse_json(text, output_model)
-                else:
-                    model = output_model(**json.loads(text))
+                model = parse_json(text, output_model)
             else:
                 model = json.loads(text)
-                if jsonschema is not None:
-                    jsonschema.validate(model, output_model)
+                jsonschema.validate(model, output_model)
+        except ValidationError as e:
+            raise StructuredLLMError(
+                f"Failed to validate LLM output against JSON schema: {e}", text
+            )
         except Exception as e:
-            if jsonschema_exceptions is not None and isinstance(
-                e, jsonschema_exceptions.ValidationError
-            ):
-                raise StructuredLLMError(
-                    f"Failed to validate LLM output against JSON schema: {e}", text
-                )
             raise StructuredLLMError(f"Failed to parse LLM output as structured JSON: {e}", text)
 
         return StructuredLLMResult(text=text, model=model)
 
     @staticmethod
-    def _build_json_prompt(schema: dict[str, Any], prompt: str, system_prompt: str | None) -> str:
+    def _build_json_prompt(schema: dict[str, Any], prompt: str) -> str:
         schema_json = json.dumps(schema)
-        if system_prompt:
-            return (
-                f"{system_prompt}\n\n"
-                f"Return ONLY a single valid JSON object conforming to this JSON schema:\n"
-                f"```json\n{schema_json}\n```\n\n"
-                f"Input:\n{prompt}"
-            )
         return (
             "Return ONLY a single valid JSON object conforming to this JSON schema:\n"
             f"```json\n{schema_json}\n```\n\n"
