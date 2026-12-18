@@ -476,9 +476,10 @@ Plugins using it:
 - [`rubric-plugin`](https://github.com/DEH-RAG/rubric-plugin/blob/feat/structured-llm-core/utility.py#L43)
   — `utility.py` on branch `feat/structured-llm-core` (commit `3981c34`), import line 3,
   `StructuredLLM.parse(...)` at line 43 for rubric evaluation JSON.
-- [`GC---Exercise-Generator`](https://github.com/forgionednl/GC---Exercise-Generator/blob/feat/structured-llm-core/plugin/exercise_generator.py#L842)
+- [`GC---Exercise-Generator`](https://github.com/forgionednl/GC---Exercise-Generator)
   — `plugin/exercise_generator.py` on branch `feat/structured-llm-core` (commit `bd3097e`), import line 14,
-  `StructuredLLM().run(...)` at line 842 for generated exercises.
+  `StructuredLLM().run(...)` at line 842 for generated exercises. The branch is local-only: the authenticated user
+  has read-only access to the repository (push permission false), so it is not pushed to origin.
 </details>
 
 <details>
