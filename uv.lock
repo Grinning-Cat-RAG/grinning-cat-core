@@ -1,15 +1,15 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <3.14"
 resolution-markers = [
     "python_full_version >= '3.13' and sys_platform == 'win32'",
     "python_full_version >= '3.13' and sys_platform == 'emscripten'",
     "python_full_version >= '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.12.*' and sys_platform == 'win32'",
-    "python_full_version < '3.12' and sys_platform == 'win32'",
     "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' and sys_platform == 'emscripten'",
     "python_full_version == '3.12.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.12' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and sys_platform == 'emscripten'",
     "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
@@ -639,6 +639,7 @@ dependencies = [
     { name = "httpx" },
     { name = "httpx-ws" },
     { name = "hypothesis" },
+    { name = "jsonschema" },
     { name = "langchain" },
     { name = "langchain-text-splitters" },
     { name = "loguru" },
@@ -686,6 +687,7 @@ requires-dist = [
     { name = "httpx" },
     { name = "httpx-ws" },
     { name = "hypothesis" },
+    { name = "jsonschema" },
     { name = "langchain" },
     { name = "langchain-text-splitters", specifier = ">=1.1.2" },
     { name = "loguru" },

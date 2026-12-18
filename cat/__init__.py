@@ -26,6 +26,7 @@ from .services.factory.llm import LLMSettings, LargeLanguageModel
 from .services.factory.vector_db import BaseVectorDatabaseHandler, VectorDatabaseSettings
 from .services.memory.messages import CatMessage, ConversationMessage, MessageWhy, UserMessage
 from .services.memory.models import RecallSettings, PointStruct
+from .services.structured_llm import StructuredLLM, StructuredLLMError, StructuredLLMResult
 from .utils import get_caller_info
 
 __all__ = [
@@ -63,6 +64,9 @@ __all__ = [
     "PointStruct",
     "RecallSettings",
     "StrayCat",
+    "StructuredLLM",
+    "StructuredLLMError",
+    "StructuredLLMResult",
     "UserMessage",
     "VectorDatabaseSettings",
     "check_permissions",
