@@ -419,6 +419,70 @@ def pizza_order(
 
 <details>
     <summary>
+        Structured LLM output
+    </summary>
+
+`StructuredLLM` (`cat.services.structured_llm`, also exported from `cat`) is a shared, stateless helper that asks an
+LLM for JSON matching a pydantic model or a dict JSON schema. Use `StructuredLLM().run(prompt, llm, output_model,
+system_prompt=None)` to call the LLM and get a parsed result, or `StructuredLLM.parse(text, output_model)` to
+parse/validate raw LLM text you already have.
+
+When the concrete LLM class overrides `with_structured_output`, `run` uses that native path; otherwise it sends a
+JSON-schema prompt and parses/validates the reply with `parse`. A native failure raises `StructuredLLMError` (there is
+no silent fallback). The optional `system_prompt` is passed as a `SystemMessage` in both paths. Both methods return
+`StructuredLLMResult` with `.text` (raw JSON) and `.model` (the parsed object); `StructuredLLMError` carries
+`.raw_text`.
+
+```python
+from pydantic import BaseModel
+
+from cat import StructuredLLM, StructuredLLMError
+
+
+class Person(BaseModel):
+    name: str
+    age: int
+
+
+# (a) run with a pydantic model
+result = await StructuredLLM().run("Extract the person from: Alice is 30", llm, Person)
+print(result.model.name, result.text)
+
+# (b) run with a dict JSON schema
+schema = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+    "required": ["name", "age"],
+}
+result = await StructuredLLM().run("Extract the person from: Alice is 30", llm, schema)
+print(result.model["name"])
+
+# (c) parse raw LLM text
+result = StructuredLLM.parse('{"name": "Alice", "age": 30}', Person)
+print(result.model)
+
+# (d) catch StructuredLLMError and use raw_text
+try:
+    result = await StructuredLLM().run("Extract the person", llm, Person)
+except StructuredLLMError as e:
+    log.warning(f"Structured output failed: {e}; raw: {e.raw_text}")
+```
+
+Plugins using it:
+
+- [`cat-graphrag`](https://github.com/Grinning-Cat-RAG/cat-graphrag/blob/feat/structured-llm-core/graphrag_handler.py#L4576)
+  — `graphrag_handler.py` on branch `feat/structured-llm-core` (commit `7b7a596`), import line 39,
+  `StructuredLLM().run(...)` at line 4576 for concept/relation extraction.
+- [`rubric-plugin`](https://github.com/DEH-RAG/rubric-plugin/blob/feat/structured-llm-core/utility.py#L43)
+  — `utility.py` on branch `feat/structured-llm-core` (commit `3981c34`), import line 3,
+  `StructuredLLM.parse(...)` at line 43 for rubric evaluation JSON.
+- [`GC---Exercise-Generator`](https://github.com/forgionednl/GC---Exercise-Generator/blob/feat/structured-llm-core/plugin/exercise_generator.py#L842)
+  — `plugin/exercise_generator.py` on branch `feat/structured-llm-core` (commit `bd3097e`), import line 14,
+  `StructuredLLM().run(...)` at line 842 for generated exercises.
+</details>
+
+<details>
+    <summary>
         MCP Clients
     </summary>
 
