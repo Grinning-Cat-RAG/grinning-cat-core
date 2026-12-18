@@ -27,6 +27,7 @@ from cat.rabbit_hole.diagnosis import (
     DOCTOR_MARKUP_RATIO,
     DOCTOR_MAX_PAIRWISE,
     DOCTOR_MAX_POINTS,
+    DOCTOR_MAX_SPLIT_CHARS,
     DOCTOR_MIN_CHARS_PER_PAGE,
     DOCTOR_MIN_CHUNK_TOKENS,
     DOCTOR_MOJIBAKE_RATIO,
@@ -1466,8 +1467,19 @@ class RabbitHole:
             payload = json.loads(raw)
             docs = [Document(**doc) for doc in (payload.get("docs") or [])]
             if split_enabled:
-                docs = split_oversized(docs, embedder_token_budget(), tokenizer)
-            expected = len(docs)
+                total_chars = sum(len(doc.page_content or "") for doc in docs)
+                if total_chars <= DOCTOR_MAX_SPLIT_CHARS:
+                    docs = await asyncio.to_thread(
+                        split_oversized, docs, embedder_token_budget(), tokenizer,
+                    )
+                    expected = len(docs)
+                else:
+                    log.info(
+                        f"Doctor: skipping the oversized split for {source.name}: "
+                        f"{total_chars} chars exceed CAT_DOCTOR_MAX_SPLIT_CHARS={DOCTOR_MAX_SPLIT_CHARS}"
+                    )
+            else:
+                expected = len(docs)
         stored_hash = next(
             (
                 (doc.metadata or {}).get("hash")
@@ -1536,7 +1548,8 @@ class RabbitHole:
                     point for point in (points or [])
                     if is_chunk_point((point.payload or {}).get("metadata") or {})
                 ]
-                findings.extend(self._diagnose_embedding_points(
+                findings.extend(await asyncio.to_thread(
+                    self._diagnose_embedding_points,
                     source, chunk_points, expected, embedder_size, embedder, split_enabled, tokenizer,
                     stored_hash,
                 ))
@@ -1949,7 +1962,9 @@ class RabbitHole:
         # the embedder. Idempotent, so a re-embedding (e.g. after a change of embedder) is harmless.
         if get_env_bool("CAT_INGESTION_SPLIT_OVERSIZED"):
             budget = embedder_token_budget()
-            docs = split_oversized(docs, budget, getattr(embedder, "_estimate_tokens", None))
+            docs = await asyncio.to_thread(
+                split_oversized, docs, budget, getattr(embedder, "_estimate_tokens", None),
+            )
 
         # embed the non-empty docs, 1:1 with the stored points
         valid_documents = list(filter(lambda doc_: doc_.page_content.strip(), docs))

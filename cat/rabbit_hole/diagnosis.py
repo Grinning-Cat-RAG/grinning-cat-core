@@ -41,6 +41,8 @@ DOCTOR_DELETING_STALE_SECONDS = _env_int("CAT_DOCTOR_DELETING_STALE_SECONDS", 36
 DOCTOR_PHASE_TIMEOUT_SECONDS = _env_int("CAT_DOCTOR_PHASE_TIMEOUT_SECONDS", 120)
 #: The maximum number of points read for a source during a diagnosis.
 DOCTOR_MAX_POINTS = _env_int("CAT_DOCTOR_MAX_POINTS", 5000)
+#: The maximum total characters of stored documents for which the diagnostic oversized split runs.
+DOCTOR_MAX_SPLIT_CHARS = _env_int("CAT_DOCTOR_MAX_SPLIT_CHARS", 200_000)
 #: The minimum extracted characters per document before a source with images is flagged as low yield.
 DOCTOR_MIN_CHARS_PER_PAGE = _env_int("CAT_DOCTOR_MIN_CHARS_PER_PAGE", 200)
 #: The maximum ratio of replacement/mojibake characters in the extracted text.

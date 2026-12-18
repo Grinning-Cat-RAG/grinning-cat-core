@@ -1515,3 +1515,45 @@ async def test_collection_probe_never_creates_a_collection(monkeypatch):
     assert handler.probe_calls == ["declarative"]
     assert handler.create_calls == []
     assert handler.delete_calls == []
+
+
+async def test_embedding_diagnosis_skips_the_split_above_the_char_threshold(monkeypatch):
+    class _ExplodingEmbedder(FakeEmbedder):
+        def __init__(self):
+            super().__init__(max_input_tokens=None)
+
+        def _estimate_tokens(self, text):
+            raise AssertionError("the tokenizer must not be called above the split threshold")
+
+    handler = FakeVectorHandler(points=[])
+    cat = _embedding_cat(docs=[_doc("x" * 500)], embedder=_ExplodingEmbedder(), handler=handler)
+    with _env_thresholds(
+        monkeypatch, CAT_INGESTION_SPLIT_OVERSIZED="true", CAT_DOCTOR_MAX_SPLIT_CHARS=100,
+    ):
+        diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert "embedding.text_points_count_mismatch" not in _codes(diagnosis)
+    assert "embedding.points_missing" in _codes(diagnosis)
+
+
+async def test_embedding_diagnosis_splits_below_the_char_threshold(monkeypatch):
+    class _CountingEmbedder(FakeEmbedder):
+        def __init__(self):
+            super().__init__(max_input_tokens=None)
+            self.tokenizer_calls = 0
+
+        def _estimate_tokens(self, text):
+            self.tokenizer_calls += 1
+            return max(1, len(text) // 3)
+
+    embedder = _CountingEmbedder()
+    handler = FakeVectorHandler(points=[])
+    cat = _embedding_cat(docs=[_doc("word " * 600)], embedder=embedder, handler=handler)
+    with _env_thresholds(
+        monkeypatch, CAT_INGESTION_SPLIT_OVERSIZED="true", CAT_DOCTOR_MAX_SPLIT_CHARS=10_000,
+    ):
+        diagnosis = await _diagnose_embedding(cat, monkeypatch)
+
+    assert embedder.tokenizer_calls > 0
+    finding = _finding(diagnosis, "embedding.text_points_count_mismatch")
+    assert finding.expected > 1
