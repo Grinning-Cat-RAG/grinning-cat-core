@@ -3,8 +3,9 @@
 import inspect
 
 import pytest
+from langchain_core.language_models import LLM
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cat.services.structured_llm import (
     StructuredLLM,
@@ -59,6 +60,20 @@ class _FakeFallbackLLM:
         return _FakeMessage(self._content)
 
 
+class _BaseLanguageModelWithoutNative(LLM):
+    """BaseLanguageModel subclass inheriting the no-op with_structured_output."""
+
+    prompts: list[str] = Field(default_factory=list)
+
+    @property
+    def _llm_type(self) -> str:
+        return "fake-base-llm"
+
+    def _call(self, prompt, stop=None, run_manager=None, **kwargs):
+        self.prompts.append(prompt)
+        return '{"name": "Ada", "age": 36}'
+
+
 async def test_run_native_path_returns_model_and_json_text():
     person = Person(name="Ada", age=36)
     llm = _FakeNativeLLM(person)
@@ -81,6 +96,24 @@ async def test_run_native_path_raises_without_falling_back():
 
     assert "Native structured output failed" in str(exc.value)
     assert exc.value.raw_text == ""
+
+
+def test_supports_native_detects_real_override():
+    assert StructuredLLM._supports_native(_FakeNativeLLM(Person(name="Ada", age=36))) is True
+    assert StructuredLLM._supports_native(_FakeFallbackLLM("{}")) is False
+    assert StructuredLLM._supports_native(_BaseLanguageModelWithoutNative()) is False
+
+
+async def test_run_base_language_model_without_override_uses_fallback():
+    llm = _BaseLanguageModelWithoutNative()
+
+    result = await StructuredLLM().run("extract", llm, Person)
+
+    assert isinstance(result.model, Person)
+    assert result.model.name == "Ada"
+    assert result.model.age == 36
+    assert len(llm.prompts) == 1
+    assert "JSON schema" in llm.prompts[0]
 
 
 async def test_run_fallback_with_pydantic_model():

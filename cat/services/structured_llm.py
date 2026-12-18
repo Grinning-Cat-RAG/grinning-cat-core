@@ -1,7 +1,7 @@
 """Shared, stateless structured-output helper for LLM calls.
 
 ``StructuredLLM.run(prompt, llm, output_model, system_prompt=None)`` asks the supplied
-LLM for structured JSON. When the LLM exposes ``with_structured_output`` the native
+LLM for structured JSON. When the LLM overrides ``with_structured_output`` the native
 branch is used and any failure raises ``StructuredLLMError`` (no silent fallback);
 otherwise a JSON-schema prompt is sent and the reply is parsed/validated by
 ``StructuredLLM.parse``. The optional ``system_prompt`` is passed as a system message in
@@ -22,6 +22,7 @@ from typing import Any
 
 import jsonschema
 from jsonschema import ValidationError
+from langchain_core.language_models import BaseLanguageModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel
@@ -54,15 +55,28 @@ class StructuredLLM:
     ) -> StructuredLLMResult:
         """Run ``llm`` on ``prompt`` and return the structured result for ``output_model``.
 
-        Uses the LLM's native ``with_structured_output`` when available; otherwise falls
-        back to a JSON-schema prompt and parses the reply with ``parse``. When provided,
-        ``system_prompt`` is passed as a system message in both paths, consistent with
-        CAT's normal LLM calls (``AgenticWorkflowTask.system_prompt`` /
-        ``ChatPromptTemplate``).
+        Uses the LLM's native ``with_structured_output`` when the concrete class
+        overrides it; otherwise falls back to a JSON-schema prompt and parses the reply
+        with ``parse``. When provided, ``system_prompt`` is passed as a system message in
+        both paths, consistent with CAT's normal LLM calls
+        (``AgenticWorkflowTask.system_prompt`` / ``ChatPromptTemplate``).
         """
-        if hasattr(llm, "with_structured_output"):
+        if self._supports_native(llm):
             return await self._run_native(prompt, llm, output_model, system_prompt)
         return await self._run_fallback(prompt, llm, output_model, system_prompt)
+
+    @staticmethod
+    def _supports_native(llm: Any) -> bool:
+        # langchain-core defines ``with_structured_output`` on ``BaseLanguageModel`` as a
+        # no-op that raises ``NotImplementedError``. Only treat it as a native path when
+        # the concrete class (or instance) actually overrides it, otherwise fall back to
+        # the prompt + jsonschema strategy.
+        if getattr(llm, "with_structured_output", None) is None:
+            return False
+        return (
+            getattr(type(llm), "with_structured_output", None)
+            is not BaseLanguageModel.with_structured_output
+        )
 
     @staticmethod
     def _is_pydantic(obj: Any) -> bool:
