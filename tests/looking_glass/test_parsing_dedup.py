@@ -115,6 +115,15 @@ async def env(monkeypatch):
         await _clean_donors()
 
 
+async def _json_value(db, key):
+    """Read a RedisJSON object unwrapped from the JSONPath ``$`` one-element list (None when missing)."""
+    raw = await db.json().get(key, "$")
+    if raw is None:
+        return None
+    value = raw[0] if isinstance(raw, list) and len(raw) == 1 else raw
+    return value if isinstance(value, dict) else None
+
+
 async def test_a_cache_hit_copies_the_donor_without_parsing(env):
     # prime the cache: the donor is parsed, its index written
     assert (await env.run("donor.pdf")).status == "done"
@@ -133,6 +142,10 @@ async def test_a_cache_hit_copies_the_donor_without_parsing(env):
     assert all(d.metadata["source"] == "copy.pdf" for d in docs)
     assert all(d.metadata["hash"] == FILE_HASH for d in docs)
     assert images[0]["image_bytes"] == b"\x89PNG", "the donor's images are rewritten for the new source"
+    donor = await _json_value(env.db, env.key)
+    assert donor is not None and isinstance(donor.get("created_at"), float)
+    assert all(d.metadata.get("_reuse_origin_at") == donor["created_at"] for d in docs)
+    assert all(d.metadata.get("_reuse_origin_key") for d in docs)
 
     pending = env.rabbit_hole._pending_chunks
     assert pending is not None and pending[0] == "copy.pdf" and pending[3] == BYTES
@@ -143,10 +156,11 @@ async def test_a_cache_miss_parses_and_registers_the_donor(env):
 
     assert result.status == "done"
     assert env.calls["parse"] == 1
-    raw = await env.db.get(env.key)
-    assert raw is not None, "a parsed source is registered as a donor for identical bytes"
-    assert '"source": "solo.pdf"' in raw
-    assert f'"agent": "{env.agent}"' in raw
+    donor = await _json_value(env.db, env.key)
+    assert donor is not None, "a parsed source is registered as a donor for identical bytes"
+    assert donor["source"] == "solo.pdf"
+    assert donor["agent"] == env.agent
+    assert isinstance(donor.get("created_at"), float)
 
 
 async def test_a_stale_donor_is_treated_as_a_miss(env):
@@ -159,8 +173,8 @@ async def test_a_stale_donor_is_treated_as_a_miss(env):
     assert env.calls["parse"] == 1, "a stale donor must fall through to the parser"
     docs, _ = chunks.read_chunks(env.file_manager, env.agent, None, "fresh.pdf")
     assert docs and all(d.metadata["source"] == "fresh.pdf" for d in docs)
-    raw = await env.db.get(env.key)
-    assert '"source": "fresh.pdf"' in raw, "the miss re-registers the current source"
+    donor = await _json_value(env.db, env.key)
+    assert donor is not None and donor["source"] == "fresh.pdf", "the miss re-registers the current source"
 
 
 async def test_a_stale_hash_is_a_miss_not_a_wrong_copy(env):
@@ -191,17 +205,17 @@ async def test_a_different_content_type_does_not_share_the_donor(env):
     assert (await env.run("same.txt")).status == "done"
     assert env.calls["parse"] == 1, "a different content type has its own key: no reuse"
 
-    assert await env.db.get(await env.key_for("probe.pdf")) is not None
-    assert await env.db.get(await env.key_for("probe.txt")) is not None
+    assert await _json_value(env.db, await env.key_for("probe.pdf")) is not None
+    assert await _json_value(env.db, await env.key_for("probe.txt")) is not None
 
 
 async def test_deleting_a_source_drops_the_index_entry_pointing_at_it(env):
     assert (await env.run("gone.pdf")).status == "done"
-    assert await env.db.get(env.key) is not None
+    assert await _json_value(env.db, env.key) is not None
 
     await engine.forget_phase_donors(env.phase, IngestionSource(env.agent, None, "gone.pdf"))
 
-    assert await env.db.get(env.key) is None, "the index entry of the deleted source is removed"
+    assert await _json_value(env.db, env.key) is None, "the index entry of the deleted source is removed"
 
 
 # --- the embedding phase, through a real CheshireCat -------------------------------------------------------------
@@ -383,3 +397,72 @@ async def test_the_embedding_copy_saves_the_copies_own_image_files():
     assert by_file[copy_image_file].payload["page_content"] == f"[Image] {copy_name}"
     assert by_file[copy_name].payload["page_content"] == f"[Image] {copy_name}"
     assert all(point.payload["metadata"]["source"] == copy_name for point in copy_points)
+
+
+async def test_embedding_copy_crosses_agents_when_the_reuse_key_matches():
+    donor_agent, source_agent = f"donor-{uuid4().hex}", f"source-{uuid4().hex}"
+    donor_name, copy_name = "donor.pdf", "copy.pdf"
+
+    class FakeHandler:
+        def __init__(self):
+            self.points = {}
+
+        async def get_all_tenant_points(self, collection_name, metadata=None, with_vectors=True, **kwargs):
+            points = self.points.get(collection_name, [])
+            if metadata:
+                points = [
+                    point for point in points
+                    if all(
+                        ((point.payload or {}).get("metadata") or {}).get(key) == value
+                        for key, value in metadata.items()
+                    )
+                ]
+            return list(points), None
+
+        async def add_points_to_tenant(self, collection_name, points):
+            self.points.setdefault(collection_name, []).extend(points)
+
+        async def delete_tenant_points_by_ids(self, collection_name, ids):
+            ids = set(ids)
+            self.points[collection_name] = [
+                point for point in self.points.get(collection_name, []) if point.id not in ids
+            ]
+
+    class Lizard:
+        async def get_cheshire_cat(self, agent_id):
+            assert agent_id == donor_agent
+            return donor_cat
+
+    collection = str(VectorMemoryType.DECLARATIVE)
+    donor_handler, source_handler = FakeHandler(), FakeHandler()
+    vector = [0.1, 0.2, 0.3, 0.4]
+    donor_point = PointStruct(
+        id=uuid4().hex, vector=vector,
+        payload={"page_content": "chunk", "metadata": {"source": donor_name, "hash": FILE_HASH}},
+    )
+    donor_handler.points[collection] = [donor_point]
+    donor_cat = SimpleNamespace(agent_key=donor_agent, vector_memory_handler=donor_handler)
+    source_cat = SimpleNamespace(
+        agent_key=source_agent, vector_memory_handler=source_handler, lizard=Lizard(),
+        plugin_manager=PassThroughPluginManager(),
+    )
+    rabbit_hole = RabbitHole()
+    rabbit_hole.cat = source_cat
+    rabbit_hole._pending_chunks = (
+        copy_name,
+        [Document(page_content="chunk", metadata={"source": copy_name, "hash": FILE_HASH})],
+        [],
+        b"",
+    )
+    phase = EmbeddingPhase(rabbit_hole)
+
+    result = await phase.copy(
+        ReuseDonor(donor_agent, None, donor_name), IngestionSource(source_agent, None, copy_name), source_cat,
+    )
+
+    assert result is not None and result.status == "done"
+    copied = source_handler.points[collection]
+    assert len(copied) == 1 and copied[0].id != donor_point.id
+    assert copied[0].vector == vector
+    assert copied[0].payload["metadata"]["source"] == copy_name
+    assert donor_handler.points[collection] == [donor_point], "the donor's points stay untouched"

@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Tuple
 
 import jwt
 
+from cat.db import crud
 from cat.env import get_env, get_env_float
 from cat.env_check import EnvironmentConfigError, jwt_secret_problem
 from cat.log import log
@@ -171,8 +172,12 @@ async def _store_refresh_token(
         "bindings": bindings,
         "family_expires_at": family_expires_at,
     }
+    token_key = _token_key(token_hash)
+    if await db.type(token_key) == "string":
+        await db.delete(token_key)
     async with db.pipeline(transaction=True) as pipe:
-        pipe.set(_token_key(token_hash), json.dumps(record), ex=ttl)
+        pipe.json().set(token_key, "$", record)
+        pipe.expire(token_key, ttl)
         # the family points to its only currently valid token
         pipe.set(_family_key(family_id), token_hash, ex=ttl)
         await pipe.execute()
@@ -224,8 +229,10 @@ async def revoke_refresh_token(token: str) -> None:
 
     db = get_async_db()
     token_hash = _hash(token)
-    raw = await db.get(_token_key(token_hash))
-    family_id = json.loads(raw)["family"] if raw else await db.get(_used_key(token_hash))
+    record, _legacy = await crud.read_json_or_legacy_string(_token_key(token_hash))
+    family_id = record.get("family") if isinstance(record, dict) else None
+    if not family_id:
+        family_id = await db.get(_used_key(token_hash))
     if family_id:
         await revoke_family(family_id)
 
@@ -242,15 +249,18 @@ async def rotate_refresh_token(token: str) -> Tuple[str, List[str], Tuple[str, i
     token_hash = _hash(token)
 
     # atomic one-time consumption: concurrent requests with the same token cannot both succeed
-    raw = await db.getdel(_token_key(token_hash))
-    if not raw:
+    record = await crud.consume_json_or_legacy_string(_token_key(token_hash))
+    if record is None:
         if family_id := await db.get(_used_key(token_hash)):
             log.warning(f"Refresh token reuse detected: revoking session family {family_id}")
             await revoke_family(family_id)
         return None
+    if not isinstance(record, dict):
+        return None
 
-    record = json.loads(raw)
-    family_id = record["family"]
+    family_id = record.get("family")
+    if not isinstance(family_id, str):
+        return None
 
     # the family must still exist and point to this very token (otherwise it was revoked)
     if await db.get(_family_key(family_id)) != token_hash:

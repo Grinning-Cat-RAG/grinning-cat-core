@@ -1,3 +1,4 @@
+import json
 from contextlib import asynccontextmanager
 from enum import Enum
 from typing import Collection, List, Dict, Any
@@ -160,6 +161,174 @@ async def delete(key: str, path: str | None = "$"):
     except RedisError as e:
         log.error(f"Redis delete error for key {key}: {e}")
         raise
+
+
+def is_wrongtype_error(exc: BaseException) -> bool:
+    """
+    Whether a Redis error is a WRONGTYPE error, across Redis versions.
+
+    Redis 7 reports ``WRONGTYPE Operation against a key holding the wrong kind of value``; Redis 8 with RedisJSON
+    reports ``Existing key has wrong Redis type`` (and some commands ``wrong kind of value``).
+
+    Args:
+        exc: The exception raised by Redis.
+
+    Returns:
+        True when the error means the key holds a different Redis type.
+    """
+    message = str(exc).lower()
+    return (
+        "wrongtype" in message
+        or "existing key has wrong redis type" in message
+        or "wrong kind of value" in message
+    )
+
+
+async def read_json_or_legacy_string(key: str, path: str | None = "$") -> tuple[Any, bool]:
+    """
+    Read a RedisJSON value, falling back to a legacy JSON-encoded STRING.
+
+    A legacy STRING key raises WRONGTYPE on JSON.GET: it is read with GET and decoded. The JSONPath ``$`` result is
+    unwrapped from its one-element list.
+
+    Args:
+        key: Redis key to read.
+        path: JSON path (default: "$").
+
+    Returns:
+        ``(value, is_legacy_string)``: ``(None, False)`` when the key is missing, ``(None, True)`` when a legacy
+        STRING is malformed JSON.
+
+    Raises:
+        RedisError: If Redis connection fails (or the key holds an unsupported type).
+    """
+    db = get_async_db()
+    try:
+        raw = await db.json().get(key, path)  # pyright: ignore[reportGeneralTypeIssues]
+    except RedisError as e:
+        if not is_wrongtype_error(e):
+            log.error(f"Redis read error for key {key}: {e}")
+            raise
+        raw = await db.get(key)
+        if raw is None:
+            return None, False
+        try:
+            return json.loads(raw), True
+        except (TypeError, ValueError):
+            return None, True
+    if raw is None:
+        return None, False
+    if (path is None or path.startswith("$")) and isinstance(raw, list):
+        if not raw:
+            return None, False
+        if len(raw) == 1:
+            return raw[0], False
+    return raw, False
+
+
+async def migrate_legacy_string_to_json(key: str, value: Any) -> bool:
+    """
+    Rewrite a legacy STRING key as RedisJSON, preserving its TTL.
+
+    The rewrite is atomic (DEL + JSON.SET + EXPIRE in a transaction pipeline). Best effort: a failure is logged and
+    returns False, never raised.
+
+    Args:
+        key: Redis key to migrate.
+        value: The already-decoded value to store as RedisJSON.
+
+    Returns:
+        True when the key was rewritten, False otherwise.
+    """
+    db = get_async_db()
+    try:
+        ttl = await db.ttl(key)
+        if ttl == -2:
+            return False
+        formatted = serialize_to_redis_json(value) if isinstance(value, (dict, list)) else value
+        async with db.pipeline(transaction=True) as pipe:
+            pipe.delete(key)
+            pipe.json().set(key, "$", formatted)
+            if ttl and ttl > 0:
+                pipe.expire(key, ttl)
+            await pipe.execute()
+        return True
+    except Exception as e:  # noqa: BLE001 - migration is best effort
+        log.warning(f"Cannot migrate legacy string key {key} to RedisJSON: {e}")
+        return False
+
+
+_CONSUME_JSON_OR_LEGACY_SCRIPT = """
+local key_type = redis.call('TYPE', KEYS[1])['ok']
+if key_type == 'ReJSON-RL' then
+    local raw = redis.call('JSON.GET', KEYS[1])
+    redis.call('DEL', KEYS[1])
+    return raw
+elseif key_type == 'string' then
+    local raw = redis.call('GET', KEYS[1])
+    redis.call('DEL', KEYS[1])
+    return raw
+end
+return nil
+"""
+
+
+async def consume_json_or_legacy_string(key: str) -> Any:
+    """
+    Atomically read and delete a RedisJSON or legacy JSON-encoded STRING key.
+
+    A Lua script checks the key type, reads the raw JSON (JSON.GET without path for ReJSON-RL, GET for string) and
+    deletes the key in one atomic step.
+
+    Args:
+        key: Redis key to consume.
+
+    Returns:
+        The decoded value, or None when the key is missing, holds another type, or is malformed JSON.
+
+    Raises:
+        RedisError: If Redis connection fails.
+    """
+    try:
+        raw = await get_async_db().eval(_CONSUME_JSON_OR_LEGACY_SCRIPT, 1, key)  # pyright: ignore[reportGeneralTypeIssues]
+    except RedisError as e:
+        log.error(f"Redis consume error for key {key}: {e}")
+        raise
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+async def store_json(key: str, value: Any, expire: int | None = None) -> Any:
+    """
+    Store a value as RedisJSON, replacing a legacy STRING key if present.
+
+    RedisJSON refuses to overwrite a non-JSON key, so a legacy STRING at the same key is deleted first.
+
+    Args:
+        key: Redis key to store.
+        value: Value to store.
+        expire: TTL in seconds (optional).
+
+    Returns:
+        Stored value if successful, None if not stored.
+
+    Raises:
+        RedisError: If Redis connection fails.
+        ValueError: If TTL is invalid.
+    """
+    db = get_async_db()
+    try:
+        key_type = await db.type(key)
+    except RedisError as e:
+        log.error(f"Redis type check error for key {key}: {e}")
+        raise
+    if key_type in ("string", b"string"):
+        await db.delete(key)
+    return await store(key, value, expire=expire)
 
 
 def escape_glob(value: str) -> str:

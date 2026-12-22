@@ -47,9 +47,11 @@ class CatLogEngine:
         self.default_log()
         self._plugin_log_handlers = []  # Initialize the list for plugin handlers
 
-        # workaround for pdfminer logging
+        # pdfminer.six logs harmless warnings on malformed PDF content streams
+        # (e.g. "Cannot set stroke color because expected 4 components but got [0]")
+        # while unstructured parses PDFs; keep only real errors.
         # https://github.com/pdfminer/pdfminer.six/issues/347
-        logging.getLogger("pdfminer").setLevel(logging.WARNING)
+        logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
     def show_log_level(self, record: dict):
         """Allows to show stuff in the log based on the global setting.

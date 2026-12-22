@@ -1,9 +1,46 @@
+import hashlib
+import json
+from typing import Any
+
 import jwt
 
 from cat.auth.permissions import get_base_permissions
 from cat.auth.tokens import JWT_ALGORITHM
+from cat.db import crud
+from cat.db.database import get_async_db
 
 from tests.utils import agent_id, chat_id, create_new_user, api_key, new_user_password, http_message
+
+
+def _token_key(refresh_token: str) -> str:
+    return f"auth:refresh:token:{hashlib.sha256(refresh_token.encode('utf-8')).hexdigest()}"
+
+
+def _family_key(family_id: str) -> str:
+    return f"auth:refresh:family:{family_id}"
+
+
+def _used_key(refresh_token: str) -> str:
+    return f"auth:refresh:used:{hashlib.sha256(refresh_token.encode('utf-8')).hexdigest()}"
+
+
+async def _token_record(refresh_token: str) -> dict[str, Any]:
+    record, legacy = await crud.read_json_or_legacy_string(_token_key(refresh_token))
+    assert legacy is False
+    assert isinstance(record, dict)
+    return record
+
+
+async def _make_token_legacy(refresh_token: str) -> dict[str, Any]:
+    """Rewrite the stored RedisJSON token record as a legacy STRING, preserving its TTL."""
+    db = get_async_db()
+    key = _token_key(refresh_token)
+    record = await _token_record(refresh_token)
+    ttl = await db.ttl(key)
+    await db.delete(key)
+    await db.set(key, json.dumps(record), ex=ttl if ttl > 0 else None)
+    assert await db.type(key) == "string"
+    return record
 
 
 async def _login(secure_client, client):
@@ -79,3 +116,49 @@ async def test_jwt_is_bound_to_an_existing_other_agent(secure_client, client, li
     headers = {"Authorization": f"Bearer {body['access_token']}", "X-Agent-ID": other_agent_id, "X-Chat-ID": chat_id}
     status_code, _ = await http_message(client, {"text": "hey"}, headers)
     assert status_code == 401
+
+
+async def test_login_stores_refresh_token_as_redisjson(secure_client, client, cheshire_cat):
+    body = await _login(secure_client, client)
+    db = get_async_db()
+    key = _token_key(body["refresh_token"])
+
+    assert await db.type(key) == "ReJSON-RL"
+    record = await _token_record(body["refresh_token"])
+    assert record["username"] == "user"
+    assert record["family"]
+    assert await db.type(_family_key(record["family"])) == "string"
+
+
+async def test_a_legacy_string_refresh_token_is_accepted_and_rotated(secure_client, client, cheshire_cat):
+    body = await _login(secure_client, client)
+    old_refresh = body["refresh_token"]
+    record = await _make_token_legacy(old_refresh)
+    db = get_async_db()
+    old_key = _token_key(old_refresh)
+
+    res = await client.post("/auth/refresh", json={"refresh_token": old_refresh})
+
+    assert res.status_code == 200
+    new_refresh = res.json()["refresh_token"]
+    assert new_refresh != old_refresh
+    assert await db.exists(old_key) == 0, "the legacy token key is consumed"
+    assert await db.type(_token_key(new_refresh)) == "ReJSON-RL"
+    assert await db.get(_used_key(old_refresh)) == record["family"]
+    assert await db.type(_used_key(old_refresh)) == "string"
+
+
+async def test_a_legacy_string_refresh_token_can_be_revoked_via_logout(secure_client, client, cheshire_cat):
+    body = await _login(secure_client, client)
+    refresh = body["refresh_token"]
+    record = await _make_token_legacy(refresh)
+    db = get_async_db()
+    token_key = _token_key(refresh)
+    family_key = _family_key(record["family"])
+
+    res = await client.post("/auth/logout", json={"refresh_token": refresh})
+
+    assert res.status_code == 204
+    assert await db.exists(token_key) == 0
+    assert await db.exists(family_key) == 0
+    assert (await client.post("/auth/refresh", json={"refresh_token": refresh})).status_code == 401

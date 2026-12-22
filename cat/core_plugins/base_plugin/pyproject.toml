@@ -8,7 +8,7 @@ dependencies = [
     "cffi==2.0.0",
     "charset-normalizer==3.4.5",
     "cryptography==46.0.5",
-    "pdfminer-six==20260107",
+    "pdfminer.six[image]==20260107",
     "pycparser==3.0",
     "pymupdf==1.28.2",
     "soupsieve==2.9.2",

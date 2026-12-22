@@ -24,6 +24,26 @@ if TYPE_CHECKING:
 
 
 @hook(priority=999)
+def rabbithole_parsing_settings(settings: Dict, cat) -> Dict:
+    """Material parser settings that affect the parsed chunks, folded in the parsing reuse key.
+
+    Plugins add their parser configuration (e.g. the options passed to ``unstructured``, languages and strategy) so
+    that a change invalidates the content-reuse donors without deleting them. No-op default: no parser settings.
+
+    Args:
+        settings: Dict
+            The parser settings collected so far.
+        cat: CheshireCat
+            Cheshire Cat instance.
+
+    Returns:
+        settings: Dict
+            The extended parser settings.
+    """
+    return settings
+
+
+@hook(priority=999)
 def rabbithole_instantiates_parsers(file_handlers: Dict, cat) -> Dict:
     """Hook the available parsers for ingesting files in the declarative memory.
 

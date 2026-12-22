@@ -47,6 +47,20 @@ PHASE_EMBEDDING = "embedding"
 #: The metadata of a chunk set by the phases themselves (not the custom metadata of the upload).
 PHASE_METADATA = ("source", "when", "hash", "chat_id")
 
+#: Metadata recording which donor reuse key a copied artifact came from and when the donor was produced.
+REUSE_ORIGIN_KEY_METADATA = "_reuse_origin_key"
+REUSE_ORIGIN_AT_METADATA = "_reuse_origin_at"
+
+
+def reuse_origin_metadata(donor: "ReuseDonor") -> Dict[str, Any]:
+    """The metadata to stamp on artifacts copied from ``donor`` (empty when it carries no origin)."""
+    metadata: Dict[str, Any] = {}
+    if donor.reuse_key is not None:
+        metadata[REUSE_ORIGIN_KEY_METADATA] = donor.reuse_key
+    if donor.created_at is not None:
+        metadata[REUSE_ORIGIN_AT_METADATA] = donor.created_at
+    return metadata
+
 
 @dataclass(frozen=True)
 class IngestionSource:
@@ -86,6 +100,8 @@ class ReuseDonor:
     agent_id: str
     chat_id: str | None
     name: str
+    created_at: float | None = None
+    reuse_key: str | None = None
 
 
 class ReuseStale(Exception):
@@ -126,6 +142,13 @@ class IngestionPhase(ABC):
         None when the donor is not usable (e.g. another agent, for an artifact that belongs to an agent); raise
         ``ReuseStale`` when its artifacts no longer match the source's inputs, so the stale entry is dropped."""
         return None
+
+    async def copy_origin(self, source: IngestionSource, cat) -> Tuple[str | None, float | None]:
+        """The reuse key and donor timestamp stamped on the source's existing copied artifacts, if any.
+
+        Used to avoid replacing a copy newer than the donor with an older one; phases that do not track the origin
+        return ``(None, None)``."""
+        return None, None
 
     async def applies_to(self, source: IngestionSource, cat) -> Tuple[bool, str | None]:
         """Whether the phase applies to the source; when it does not, the phase is ``skipped`` with the reason."""
@@ -251,6 +274,21 @@ async def service_settings(key_id: str, category: str) -> Dict:
     }
 
 
+async def parser_settings(cat) -> Any:
+    """The material parser settings contributed by plugins (e.g. unstructured languages/strategy).
+
+    These settings affect the parsed chunks, so they are part of the parsing reuse key: a change invalidates the
+    parsing donors without needing to delete them. A missing hook or a failing hook never fails the phase."""
+    manager = getattr(cat, "plugin_manager", None)
+    if manager is None:
+        return {}
+    try:
+        return await manager.execute_hook("rabbithole_parsing_settings", {}, caller=cat) or {}
+    except Exception as e:  # noqa: BLE001 - dedup metadata is best effort
+        log.warning(f"Agent id: {getattr(cat, 'agent_key', None)}. Parser settings lookup failed: {e}")
+        return {}
+
+
 class ParsingChunkingPhase(IngestionPhase):
     id = PHASE_PARSING_CHUNKING
     label = "Parsing and chunking"
@@ -283,8 +321,10 @@ class ParsingChunkingPhase(IngestionPhase):
             return None
         content_type, file_hash, _ = identity
         settings = await self.settings(cat)
+        parser = await parser_settings(cat)
+        material = {"chunker": settings, "parser": parser}
         return hashlib.sha256(
-            f"{self.id}:{_canonical(settings)}:{content_type}:{file_hash}".encode()
+            f"{self.id}:{_canonical(material)}:{content_type}:{file_hash}".encode()
         ).hexdigest()
 
     async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> PhaseResult | None:
@@ -311,6 +351,9 @@ class ParsingChunkingPhase(IngestionPhase):
         docs = await self.rabbit_hole._prepare_documents(
             docs, source.name, file_hash, row.get("metadata") or {}, source.chat_id,
         )
+        origin = reuse_origin_metadata(donor)
+        for doc in docs:
+            doc.metadata.update(origin)
         await asyncio.to_thread(chunks.delete_all, file_manager, source.agent_id, source.chat_id, source.name, True)
         await asyncio.to_thread(
             chunks.write_chunks, file_manager, source.agent_id, source.chat_id, source.name, docs, images,
@@ -319,6 +362,16 @@ class ParsingChunkingPhase(IngestionPhase):
         self.rabbit_hole._pending_chunks = (source.name, docs, images, file_bytes)
         log.info(f"Agent id: {source.agent_id}. Reused the parsing of {donor.name} for {source.name}.")
         return PhaseResult(status="done", processed=len(docs))
+
+    async def copy_origin(self, source: IngestionSource, cat) -> Tuple[str | None, float | None]:
+        try:
+            docs, _ = await asyncio.to_thread(
+                chunks.read_chunks, cat.file_manager, source.agent_id, source.chat_id, source.name,
+            )
+        except Exception:  # noqa: BLE001 - no stored chunks means no known copy origin
+            return None, None
+        metadata = next((doc.metadata for doc in docs if isinstance(doc.metadata, dict)), {})
+        return metadata.get(REUSE_ORIGIN_KEY_METADATA), metadata.get(REUSE_ORIGIN_AT_METADATA)
 
     async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:
         """Diagnose the stored chunks, source bytes and extracted images of the source (read-only)."""
@@ -353,16 +406,39 @@ class EmbeddingPhase(IngestionPhase):
         settings = await self.settings(cat)
         return hashlib.sha256(f"{self.id}:{_canonical(settings)}:{parsing_key}".encode()).hexdigest()
 
+    async def _donor_vector_handler(self, donor: ReuseDonor, source: IngestionSource, cat):
+        """The vector handler that can read the donor's tenant: the source's own or the donor agent's.
+
+        The reuse key already folds the embedder settings and the parsing key (chunks, parser and chunker settings),
+        so an aligned donor's vectors are exactly the vectors the source would compute. When the donor belongs to
+        another agent, its points are read through that agent's tenant-scoped handler (the current agent's handler
+        filters by its own ``tenant_id``)."""
+        if donor.agent_id == source.agent_id:
+            return cat.vector_memory_handler
+        lizard = getattr(cat, "lizard", None)
+        if lizard is None:
+            return None
+        try:
+            donor_cat = await lizard.get_cheshire_cat(donor.agent_id)
+        except Exception as e:  # noqa: BLE001 - a missing donor agent is a dedup miss, never a failure of the phase
+            log.warning(
+                f"Agent id: {source.agent_id}. Cannot load the embedding donor agent {donor.agent_id} "
+                f"for {source.name}: {e}"
+            )
+            return None
+        return getattr(donor_cat, "vector_memory_handler", None)
+
     async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> PhaseResult | None:
-        if donor.agent_id != source.agent_id:
-            return None  # the vectors of an agent are its own: another agent's are not readable
         file_hash = await self._source_hash(source)
         if file_hash is None:
             return None
         handler = cat.vector_memory_handler
+        donor_handler = await self._donor_vector_handler(donor, source, cat)
+        if donor_handler is None:
+            return None
         donor_source = IngestionSource(donor.agent_id, donor.chat_id, donor.name)
         try:
-            points, _ = await handler.get_all_tenant_points(
+            points, _ = await donor_handler.get_all_tenant_points(
                 self.rabbit_hole._collection(donor.chat_id),
                 metadata=self.rabbit_hole._source_filter(donor_source), with_vectors=True,
             )
@@ -442,6 +518,7 @@ class EmbeddingPhase(IngestionPhase):
             metadata["chat_id"] = source.chat_id
         else:
             metadata.pop("chat_id", None)
+        metadata.update(reuse_origin_metadata(donor))
         payload["metadata"] = metadata
         data["payload"] = payload
         new_point = PointStruct(**data)
@@ -509,6 +586,21 @@ class EmbeddingPhase(IngestionPhase):
             if data and hashlib.sha256(data).hexdigest()[:8] == digest:
                 return image
         return None
+
+    async def copy_origin(self, source: IngestionSource, cat) -> Tuple[str | None, float | None]:
+        handler = cat.vector_memory_handler
+        try:
+            points, _ = await handler.get_all_tenant_points(
+                self.rabbit_hole._collection(source.chat_id),
+                metadata=self.rabbit_hole._source_filter(source), with_vectors=False,
+            )
+        except Exception:  # noqa: BLE001 - no stored points means no known copy origin
+            return None, None
+        for point in points or []:
+            metadata = (getattr(point, "payload", None) or {}).get("metadata") or {}
+            if REUSE_ORIGIN_AT_METADATA in metadata:
+                return metadata.get(REUSE_ORIGIN_KEY_METADATA), metadata.get(REUSE_ORIGIN_AT_METADATA)
+        return None, None
 
     async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:
         """Diagnose the stored chunks' embeddings and points of the source (read-only)."""

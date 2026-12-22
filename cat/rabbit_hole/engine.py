@@ -7,7 +7,6 @@ has no live worker, and can be taken over. The diary of a phase is written only 
 import asyncio
 import contextlib
 import contextvars
-import json
 import os
 import socket
 import time
@@ -261,29 +260,43 @@ async def _run_phase(phase: IngestionPhase, source: IngestionSource, cat) -> Pha
         await asyncio.sleep(retry_after)
 
 
-async def _read_donor(key: str) -> ReuseDonor | None:
+async def _read_donor(key: str, reuse_key: str | None = None) -> ReuseDonor | None:
     """The donor recorded for a reuse key, or None (a lookup failure never fails the phase)."""
     try:
-        raw = await get_async_db().get(key)
+        data, legacy = await crud.read_json_or_legacy_string(key)
     except Exception as e:  # noqa: BLE001 - the dedup is an optimization, never a reason to fail
         log.warning(f"Reuse-donor lookup failed ({key}): {e}")
         return None
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
+    if legacy:
+        if not isinstance(data, dict):
+            try:
+                await get_async_db().delete(key)
+            except Exception as e:  # noqa: BLE001 - best-effort cleanup
+                log.warning(f"Cannot remove the malformed reuse donor ({key}): {e}")
+            return None
+        await crud.migrate_legacy_string_to_json(key, data)
     if not isinstance(data, dict) or not data.get("agent") or not data.get("source"):
         return None
-    return ReuseDonor(data["agent"], data.get("chat_id"), data["source"])
+    created_at = data.get("created_at")
+    try:
+        created_at = float(created_at) if created_at is not None else None
+    except (TypeError, ValueError):
+        created_at = None
+    return ReuseDonor(
+        data["agent"], data.get("chat_id"), data["source"], created_at=created_at, reuse_key=reuse_key,
+    )
 
 
 async def _register_donor(key: str, source: IngestionSource) -> None:
     """Record the source as the donor of its artifacts under the reuse key (best-effort: a failure is only logged)."""
-    value = json.dumps({"agent": source.agent_id, "chat_id": source.chat_id, "source": source.name})
+    value = {
+        "agent": source.agent_id,
+        "chat_id": source.chat_id,
+        "source": source.name,
+        "created_at": time.time(),
+    }
     try:
-        await get_async_db().set(key, value, ex=REUSE_DONOR_TTL_SECONDS)
+        await crud.store_json(key, value, expire=REUSE_DONOR_TTL_SECONDS)
     except Exception as e:  # noqa: BLE001 - the phase already succeeded
         log.warning(f"Agent id: {source.agent_id}. Cannot record the reuse donor for {source.name}: {e}")
 
@@ -304,12 +317,10 @@ async def forget_phase_donors(phase: IngestionPhase, source: IngestionSource) ->
     try:
         db = get_async_db()
         async for key in db.scan_iter(f"{REUSE_DONOR_PREFIX}{phase.id}:*"):
-            raw = await db.get(key)
-            if not raw:
-                continue
-            try:
-                donor = json.loads(raw)
-            except (TypeError, ValueError):
+            donor, legacy = await crud.read_json_or_legacy_string(key)
+            if legacy and isinstance(donor, dict):
+                await crud.migrate_legacy_string_to_json(key, donor)
+            if not isinstance(donor, dict):
                 continue
             if (
                 donor.get("agent") == source.agent_id
@@ -319,6 +330,31 @@ async def forget_phase_donors(phase: IngestionPhase, source: IngestionSource) ->
                 await db.delete(key)
     except Exception as e:  # noqa: BLE001 - a leftover entry is dropped on its next lookup
         log.warning(f"Agent id: {source.agent_id}. Cannot clean the reuse donors of {source.name}: {e}")
+
+
+async def forget_source_reuse_donors(
+    phases: List[IngestionPhase], source: IngestionSource, cat, phase_ids: set[str] | None = None,
+) -> List[str]:
+    """Delete the donor entries for the source's current reuse keys (all phases, or ``phase_ids``).
+
+    A batch reingestion calls this once before processing its sources: the first occurrence of each content key
+    then processes fresh and the later identical sources copy its fresh artifacts. Best effort: a failing reuse key
+    is only logged. Returns the ids of the phases whose donor entry was deleted."""
+    by_id = {phase.id: phase for phase in phases}
+    reuse_keys: Dict[str, str | None] = {}
+    forgotten: List[str] = []
+    for phase in phases:
+        if phase_ids is not None and phase.id not in phase_ids:
+            continue
+        try:
+            key = await _reuse_key_for(phase, source, cat, reuse_keys, by_id)
+        except Exception as e:  # noqa: BLE001 - dedup invalidation must never abort a reingestion
+            log.warning(f"Agent id: {source.agent_id}. {phase.id} reuse key failed for {source.name}: {e}")
+            continue
+        if key:
+            await _delete_donor(donor_key(phase, key))
+            forgotten.append(phase.id)
+    return forgotten
 
 
 async def _reuse_key_for(phase, source, cat, reuse_keys: Dict[str, str | None], by_id: Dict[str, IngestionPhase]) -> str | None:
@@ -338,13 +374,26 @@ async def _reuse_key_for(phase, source, cat, reuse_keys: Dict[str, str | None], 
     return reuse_keys[phase.id]
 
 
-async def _copy_from_donor(phase: IngestionPhase, entry: str, source: IngestionSource, cat) -> PhaseResult | None:
+async def _copy_from_donor(
+    phase: IngestionPhase, entry: str, source: IngestionSource, cat, reuse_key: str | None = None,
+) -> PhaseResult | None:
     """Copy the donor recorded under ``entry`` for the source, or None when there is no usable donor.
 
-    A stale donor is deleted; any other dedup failure is only logged, so the phase falls through to ``process``."""
-    donor = await _read_donor(entry)
+    A stale donor is deleted; any other dedup failure is only logged, so the phase falls through to ``process``.
+    When the source already holds a copy of the same reuse key at least as new as the donor, that copy is kept."""
+    donor = await _read_donor(entry, reuse_key=reuse_key)
     if donor is None or _same_source(donor, source):
         return None
+    if reuse_key is not None and donor.created_at is not None:
+        try:
+            origin_key, origin_at = await phase.copy_origin(source, cat)
+        except Exception:  # noqa: BLE001 - a missing origin never blocks the copy
+            origin_key, origin_at = None, None
+        if origin_key == reuse_key and origin_at is not None and origin_at >= donor.created_at:
+            log.info(
+                f"Agent id: {source.agent_id}. {phase.id} for {source.name} keeps its copy newer than the donor."
+            )
+            return PhaseResult(status="done", reason="existing copy is at least as fresh as the donor")
     try:
         return await phase.copy(donor, source, cat)
     except ReuseStale:
@@ -372,12 +421,12 @@ async def run_phase(phase: IngestionPhase, source: IngestionSource, cat, reuse_k
         log.warning(f"Agent id: {source.agent_id}. {phase.id} reuse skipped for {source.name}: {e}")
     if key:
         entry = donor_key(phase, key)
-        copied = await _copy_from_donor(phase, entry, source, cat)
+        copied = await _copy_from_donor(phase, entry, source, cat, reuse_key=key)
         if copied is not None:
             return copied
         try:
             async with reuse_lock(phase, key, source):
-                copied = await _copy_from_donor(phase, entry, source, cat)
+                copied = await _copy_from_donor(phase, entry, source, cat, reuse_key=key)
                 if copied is not None:
                     return copied
                 result = await _run_phase(phase, source, cat)
@@ -639,6 +688,6 @@ async def delete_source(rabbit_hole, cat, source: IngestionSource) -> None:
 __all__ = [
     "BOOT_ID", "OWNER", "IngestionCanceled", "LockError", "LockLost", "REUSE_LOCK_PREFIX", "ReuseBusy",
     "agent_exists", "collect_phases", "delete_source", "donor_key", "forget_phase_donors",
-    "purge_source_artifacts", "reuse_lock", "reuse_lock_key", "run_phase", "heartbeat_seconds",
+    "forget_source_reuse_donors", "purge_source_artifacts", "reuse_lock", "reuse_lock_key", "run_phase", "heartbeat_seconds",
     "lock_timeout_seconds", "run_phases", "source_lock", "store_grounded_freshness",
 ]

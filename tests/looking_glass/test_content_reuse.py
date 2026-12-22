@@ -76,6 +76,15 @@ def _lock_key(phase, key):
     return "lock:" + engine.reuse_lock_key(phase, key).replace("*", "_").replace(":", "_")
 
 
+async def _json_value(db, key) -> dict[str, Any] | None:
+    """Read a RedisJSON object unwrapped from the JSONPath ``$`` one-element list (None when missing)."""
+    raw = await db.json().get(key, "$")
+    if raw is None:
+        return None
+    value = raw[0] if isinstance(raw, list) and len(raw) == 1 else raw
+    return value if isinstance(value, dict) else None
+
+
 @pytest.fixture
 async def reuse():
     """A unique reuse key, the test DB and the cleanup of the donor/lock keys a test touches."""
@@ -192,8 +201,10 @@ async def test_concurrent_identical_content_processes_once_and_the_loser_is_busy
     assert phase.copied == [], "the busy worker never copies or processes"
     assert done.status == "done"
 
-    raw = await reuse.db.get(engine.donor_key(phase, reuse.key))
-    assert raw is not None and '"source": "a.txt"' in raw, "the first worker registers the donor"
+    donor_key = engine.donor_key(phase, reuse.key)
+    donor = await _json_value(reuse.db, donor_key)
+    assert donor is not None and donor["source"] == "a.txt", "the first worker registers the donor"
+    assert await reuse.db.type(donor_key) == "ReJSON-RL"
 
     retry = await engine.run_phase(phase, source_b, cat)
 
@@ -213,8 +224,10 @@ async def test_sequential_identical_content_copies_the_donor(reuse):
     assert first.status == "done" and second.status == "done"
     assert phase.processed == ["a.txt"]
     assert phase.copied == [("a.txt", "b.txt")]
-    raw = await reuse.db.get(engine.donor_key(phase, reuse.key))
-    assert raw is not None and '"source": "a.txt"' in raw
+    donor_key = engine.donor_key(phase, reuse.key)
+    donor = await _json_value(reuse.db, donor_key)
+    assert donor is not None and donor["source"] == "a.txt"
+    assert await reuse.db.type(donor_key) == "ReJSON-RL"
 
 
 async def test_different_content_keys_do_not_share_a_donor(reuse):
@@ -248,7 +261,7 @@ async def test_a_stale_donor_is_deleted_and_the_phase_processes(reuse):
     seen_donor_during_process = []
 
     async def process(source, cat):
-        seen_donor_during_process.append(await reuse.db.get(donor_key))
+        seen_donor_during_process.append(await _json_value(reuse.db, donor_key))
         return PhaseResult(status="done", processed=1)
 
     async def copy(donor, source, cat):
@@ -263,8 +276,9 @@ async def test_a_stale_donor_is_deleted_and_the_phase_processes(reuse):
     assert phase.copied == [("old.txt", "new.txt")]
     assert phase.processed == ["new.txt"]
     assert seen_donor_during_process == [None], "the stale donor is deleted before processing"
-    raw = await reuse.db.get(donor_key)
-    assert raw is not None and '"source": "new.txt"' in raw
+    donor = await _json_value(reuse.db, donor_key)
+    assert donor is not None and donor["source"] == "new.txt"
+    assert await reuse.db.type(donor_key) == "ReJSON-RL"
 
 
 async def test_a_donor_copy_failure_falls_through_to_process(reuse):
@@ -283,8 +297,9 @@ async def test_a_donor_copy_failure_falls_through_to_process(reuse):
     assert result.status == "done"
     assert phase.copied and set(phase.copied) == {("old.txt", "new.txt")}
     assert phase.processed == ["new.txt"], "a copy failure falls through to process"
-    raw = await reuse.db.get(donor_key)
-    assert raw is not None and '"source": "new.txt"' in raw
+    donor = await _json_value(reuse.db, donor_key)
+    assert donor is not None and donor["source"] == "new.txt"
+    assert await reuse.db.type(donor_key) == "ReJSON-RL"
 
 
 async def test_a_lost_claim_stops_without_registering_a_donor(reuse, monkeypatch):
@@ -317,7 +332,7 @@ async def test_a_lost_claim_stops_without_registering_a_donor(reuse, monkeypatch
         await engine.run_phase(phase, IngestionSource("agent", None, "a.txt"), reuse.cat)
 
     assert phase.processed == ["a.txt"]
-    assert await reuse.db.get(donor_key) is None, "a lost claim never registers a donor"
+    assert await _json_value(reuse.db, donor_key) is None, "a lost claim never registers a donor"
 
 
 @pytest.mark.parametrize("failure", ["error_result", "exception"])
@@ -337,15 +352,16 @@ async def test_a_failed_phase_releases_the_claim_without_registering_a_donor(reu
     result = await engine.run_phase(phase, IngestionSource("agent", None, "a.txt"), cat)
 
     assert result.status == "error"
-    assert await reuse.db.get(donor_key) is None, "a failed phase never registers a donor"
+    assert await _json_value(reuse.db, donor_key) is None, "a failed phase never registers a donor"
 
     phase._process = None
     second = await engine.run_phase(phase, IngestionSource("agent", None, "b.txt"), cat)
 
     assert second.status == "done", "the claim is released after a failure"
     assert phase.processed == ["a.txt", "b.txt"]
-    raw = await reuse.db.get(donor_key)
-    assert raw is not None and '"source": "b.txt"' in raw
+    donor = await _json_value(reuse.db, donor_key)
+    assert donor is not None and donor["source"] == "b.txt"
+    assert await reuse.db.type(donor_key) == "ReJSON-RL"
 
 
 async def test_the_donor_is_registered_before_the_claim_is_released(reuse, monkeypatch):
@@ -376,3 +392,164 @@ async def test_the_donor_is_registered_before_the_claim_is_released(reuse, monke
     assert result.status == "done"
     assert held_at_register == [True], "the donor is registered while the claim is still held"
     assert held["value"] is False, "the claim is released after the registration"
+
+
+# --- legacy STRING donors: migration on read and malformed cleanup ------------------------------------------------
+
+
+async def test_a_legacy_string_donor_is_migrated_to_json_on_read_with_ttl_preserved(reuse):
+    phase = FakePhase(reuse.key)
+    reuse.track(phase, reuse.key)
+    donor_key = engine.donor_key(phase, reuse.key)
+    await reuse.db.set(
+        donor_key,
+        json.dumps({"agent": "agent", "chat_id": None, "source": "old.txt"}),
+        ex=3600,
+    )
+    assert await reuse.db.type(donor_key) == "string"
+
+    result = await engine.run_phase(phase, IngestionSource("agent", None, "new.txt"), reuse.cat)
+
+    assert result.status == "done"
+    assert phase.copied == [("old.txt", "new.txt")]
+    assert phase.processed == []
+    assert await reuse.db.type(donor_key) == "ReJSON-RL"
+    donor = await _json_value(reuse.db, donor_key)
+    assert donor == {"agent": "agent", "chat_id": None, "source": "old.txt"}
+    ttl = await reuse.db.ttl(donor_key)
+    assert 3500 <= ttl <= 3600, f"the legacy TTL is preserved, got {ttl}"
+
+
+async def test_a_malformed_legacy_donor_is_deleted_and_the_phase_processes(reuse):
+    phase = FakePhase(reuse.key)
+    reuse.track(phase, reuse.key)
+    donor_key = engine.donor_key(phase, reuse.key)
+    await reuse.db.set(donor_key, "{not json")
+    seen_donor_during_process = []
+
+    async def process(source, cat):
+        seen_donor_during_process.append(await _json_value(reuse.db, donor_key))
+        return PhaseResult(status="done", processed=1)
+
+    phase._process = process
+
+    result = await engine.run_phase(phase, IngestionSource("agent", None, "new.txt"), reuse.cat)
+
+    assert result.status == "done"
+    assert phase.copied == []
+    assert phase.processed == ["new.txt"]
+    assert seen_donor_during_process == [None], "the malformed legacy donor is deleted before processing"
+    assert await reuse.db.type(donor_key) == "ReJSON-RL"
+    donor = await _json_value(reuse.db, donor_key)
+    assert donor is not None and donor["source"] == "new.txt"
+
+
+async def test_forget_phase_donors_removes_matching_json_and_legacy_donors(reuse):
+    phase = FakePhase(reuse.key)
+    matching_json = engine.donor_key(phase, f"{reuse.key}-json")
+    matching_legacy = engine.donor_key(phase, f"{reuse.key}-legacy")
+    other_json = engine.donor_key(phase, f"{reuse.key}-other-json")
+    other_legacy = engine.donor_key(phase, f"{reuse.key}-other-legacy")
+    for key in (matching_json, matching_legacy, other_json, other_legacy):
+        reuse.track(phase, key.removeprefix(f"{engine.REUSE_DONOR_PREFIX}{phase.id}:"))
+    await reuse.db.json().set(matching_json, "$", {"agent": "agent", "chat_id": None, "source": "a.txt"})
+    await reuse.db.set(matching_legacy, json.dumps({"agent": "agent", "chat_id": None, "source": "a.txt"}))
+    await reuse.db.json().set(other_json, "$", {"agent": "agent", "chat_id": None, "source": "b.txt"})
+    await reuse.db.set(other_legacy, json.dumps({"agent": "agent", "chat_id": None, "source": "b.txt"}))
+
+    await engine.forget_phase_donors(phase, IngestionSource("agent", None, "a.txt"))
+
+    assert await reuse.db.exists(matching_json) == 0
+    assert await reuse.db.exists(matching_legacy) == 0
+    assert await reuse.db.exists(other_json) == 1
+    assert await reuse.db.exists(other_legacy) == 1
+    assert await reuse.db.type(other_legacy) == "ReJSON-RL", "a non-matching legacy donor is migrated"
+
+
+# --- donor invalidation, parser fingerprint and timestamps --------------------------------------------------------
+
+
+async def test_forget_source_reuse_donors_deletes_the_key_and_keeps_others(reuse):
+    phase = FakePhase(reuse.key)
+    reuse.track(phase, reuse.key)
+    donor_key = engine.donor_key(phase, reuse.key)
+    other_key = engine.donor_key(phase, f"{reuse.key}-other")
+    reuse.track(phase, f"{reuse.key}-other")
+    await reuse.db.json().set(donor_key, "$", {"agent": "agent", "chat_id": None, "source": "a.txt", "created_at": 1.0})
+    await reuse.db.json().set(other_key, "$", {"agent": "agent", "chat_id": None, "source": "b.txt", "created_at": 1.0})
+
+    forgotten = await engine.forget_source_reuse_donors([phase], IngestionSource("agent", None, "a.txt"), reuse.cat)
+
+    assert forgotten == [phase.id]
+    assert await _json_value(reuse.db, donor_key) is None
+    assert await _json_value(reuse.db, other_key) is not None
+
+
+async def test_parser_settings_are_part_of_the_parsing_reuse_key(monkeypatch):
+    class PluginManager:
+        def __init__(self):
+            self.parser = {"unstructured": {"languages": ["eng", "ita"]}}
+
+        async def execute_hook(self, name, *args, caller=None):
+            assert name == "rabbithole_parsing_settings"
+            return self.parser
+
+    settings = {"name": "chunker-1", "value": {"chunk_size": 512}}
+
+    async def fake_settings(key_id, category):
+        return settings
+
+    async def fake_status(agent_id, chat_id, name):
+        return {"content_type": "application/pdf"}
+
+    monkeypatch.setattr(phases_module, "service_settings", fake_settings)
+    monkeypatch.setattr(crud_ingestions, "get_status", fake_status)
+    phase = ParsingChunkingPhase(FakeRabbitHole({"first.pdf": b"same bytes"}))
+    cat = SimpleNamespace(agent_key="agent", plugin_manager=PluginManager())
+    source = IngestionSource("agent", None, "first.pdf")
+
+    first = await phase.reuse_key(source, cat)
+    cat.plugin_manager.parser = {"unstructured": {"languages": ["eng"]}}
+    changed = await phase.reuse_key(source, cat)
+
+    assert first is not None and first != changed, "a parser settings change must change the parsing reuse key"
+
+
+async def test_a_copy_newer_than_the_donor_is_kept(reuse):
+    phase = FakePhase(reuse.key)
+    reuse.track(phase, reuse.key)
+    donor_key = engine.donor_key(phase, reuse.key)
+    await reuse.db.json().set(
+        donor_key, "$",
+        {"agent": "agent", "chat_id": None, "source": "old.txt", "created_at": 100.0},
+    )
+
+    async def copy_origin(source, cat):
+        return reuse.key, 200.0
+
+    phase.copy_origin = copy_origin
+
+    result = await engine.run_phase(phase, IngestionSource("agent", None, "new.txt"), reuse.cat)
+
+    assert result.status == "done"
+    assert phase.copied == [] and phase.processed == [], "an existing newer copy is not replaced by an older donor"
+
+
+async def test_a_copy_older_than_the_donor_is_recopied(reuse):
+    phase = FakePhase(reuse.key)
+    reuse.track(phase, reuse.key)
+    donor_key = engine.donor_key(phase, reuse.key)
+    await reuse.db.json().set(
+        donor_key, "$",
+        {"agent": "agent", "chat_id": None, "source": "old.txt", "created_at": 200.0},
+    )
+
+    async def copy_origin(source, cat):
+        return reuse.key, 100.0
+
+    phase.copy_origin = copy_origin
+
+    result = await engine.run_phase(phase, IngestionSource("agent", None, "new.txt"), reuse.cat)
+
+    assert result.status == "done"
+    assert phase.copied == [("old.txt", "new.txt")], "an older copy is replaced by the newer donor"
