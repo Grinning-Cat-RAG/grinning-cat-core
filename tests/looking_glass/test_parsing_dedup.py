@@ -466,3 +466,108 @@ async def test_embedding_copy_crosses_agents_when_the_reuse_key_matches():
     assert copied[0].vector == vector
     assert copied[0].payload["metadata"]["source"] == copy_name
     assert donor_handler.points[collection] == [donor_point], "the donor's points stay untouched"
+
+
+async def test_embedding_copy_keeps_the_donor_cat_alive_while_reading_its_points():
+    donor_agent, source_agent = f"donor-{uuid4().hex}", f"source-{uuid4().hex}"
+    donor_name, copy_name = "donor.pdf", "copy.pdf"
+
+    class ClosingHandler:
+        """A handler that fails once closed, like GraphRAGHandler after close()."""
+
+        def __init__(self):
+            self.closed = False
+            self.points = {}
+
+        async def get_all_tenant_points(self, collection_name, metadata=None, with_vectors=True, **kwargs):
+            if self.closed:
+                raise RuntimeError("Neo4j driver not initialized")
+            points = self.points.get(collection_name, [])
+            if metadata:
+                points = [
+                    point for point in points
+                    if all(
+                        ((point.payload or {}).get("metadata") or {}).get(key) == value
+                        for key, value in metadata.items()
+                    )
+                ]
+            return list(points), None
+
+        async def add_points_to_tenant(self, collection_name, points):
+            self.points.setdefault(collection_name, []).extend(points)
+
+        async def delete_tenant_points_by_ids(self, collection_name, ids):
+            ids = set(ids)
+            self.points[collection_name] = [
+                point for point in self.points.get(collection_name, []) if point.id not in ids
+            ]
+
+    class DonorCat:
+        """A donor cat whose finalizer closes its handler, like CheshireCat.__del__ -> shutdown()."""
+
+        def __init__(self, handler):
+            self.agent_key = donor_agent
+            self.vector_memory_handler = handler
+
+        def __del__(self):
+            self.vector_memory_handler.closed = True
+
+    class Lizard:
+        async def get_cheshire_cat(self, agent_id):
+            assert agent_id == donor_agent
+            # The only reference to the donor cat: dropping it here triggers __del__ immediately.
+            return DonorCat(donor_handler)
+
+    collection = str(VectorMemoryType.DECLARATIVE)
+    donor_handler, source_handler = ClosingHandler(), ClosingHandler()
+    vector = [0.1, 0.2, 0.3, 0.4]
+    donor_point = PointStruct(
+        id=uuid4().hex, vector=vector,
+        payload={"page_content": "chunk", "metadata": {"source": donor_name, "hash": FILE_HASH}},
+    )
+    donor_handler.points[collection] = [donor_point]
+    source_cat = SimpleNamespace(
+        agent_key=source_agent, vector_memory_handler=source_handler, lizard=Lizard(),
+        plugin_manager=PassThroughPluginManager(),
+    )
+    rabbit_hole = RabbitHole()
+    rabbit_hole.cat = source_cat
+    rabbit_hole._pending_chunks = (
+        copy_name,
+        [Document(page_content="chunk", metadata={"source": copy_name, "hash": FILE_HASH})],
+        [],
+        b"",
+    )
+    phase = EmbeddingPhase(rabbit_hole)
+
+    result = await phase.copy(
+        ReuseDonor(donor_agent, None, donor_name), IngestionSource(source_agent, None, copy_name), source_cat,
+    )
+
+    assert result is not None and result.status == "done"
+    copied = source_handler.points[collection]
+    assert len(copied) == 1 and copied[0].id != donor_point.id
+    assert copied[0].vector == vector
+    assert copied[0].payload["metadata"]["source"] == copy_name
+    assert donor_handler.points[collection] == [donor_point], "the donor's points stay untouched"
+
+
+async def test_embedding_copy_returns_none_when_the_same_agent_handler_is_missing():
+    agent = f"agent-{uuid4().hex}"
+    source_name = "copy.pdf"
+    cat = SimpleNamespace(agent_key=agent, vector_memory_handler=None)
+    rabbit_hole = RabbitHole()
+    rabbit_hole.cat = cat
+    rabbit_hole._pending_chunks = (
+        source_name,
+        [Document(page_content="chunk", metadata={"source": source_name, "hash": FILE_HASH})],
+        [],
+        b"",
+    )
+    phase = EmbeddingPhase(rabbit_hole)
+
+    result = await phase.copy(
+        ReuseDonor(agent, None, "donor.pdf"), IngestionSource(agent, None, source_name), cat,
+    )
+
+    assert result is None

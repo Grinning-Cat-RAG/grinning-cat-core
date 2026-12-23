@@ -407,14 +407,19 @@ class EmbeddingPhase(IngestionPhase):
         return hashlib.sha256(f"{self.id}:{_canonical(settings)}:{parsing_key}".encode()).hexdigest()
 
     async def _donor_vector_handler(self, donor: ReuseDonor, source: IngestionSource, cat):
-        """The vector handler that can read the donor's tenant: the source's own or the donor agent's.
+        """The donor cat and the vector handler that can read its tenant: the source's own or the donor agent's.
 
         The reuse key already folds the embedder settings and the parsing key (chunks, parser and chunker settings),
         so an aligned donor's vectors are exactly the vectors the source would compute. When the donor belongs to
         another agent, its points are read through that agent's tenant-scoped handler (the current agent's handler
-        filters by its own ``tenant_id``)."""
+        filters by its own ``tenant_id``). The donor cat is returned together with its handler so the caller keeps it
+        alive: dropping it runs ``CheshireCat.__del__`` -> ``shutdown()``, which closes the handler (and its driver)
+        while the copy is still reading the donor's points."""
         if donor.agent_id == source.agent_id:
-            return cat.vector_memory_handler
+            handler = cat.vector_memory_handler
+            if handler is None:
+                return None
+            return cat, handler
         lizard = getattr(cat, "lizard", None)
         if lizard is None:
             return None
@@ -426,16 +431,21 @@ class EmbeddingPhase(IngestionPhase):
                 f"for {source.name}: {e}"
             )
             return None
-        return getattr(donor_cat, "vector_memory_handler", None)
+        handler = getattr(donor_cat, "vector_memory_handler", None)
+        if handler is None:
+            return None
+        return donor_cat, handler
 
     async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> PhaseResult | None:
         file_hash = await self._source_hash(source)
         if file_hash is None:
             return None
         handler = cat.vector_memory_handler
-        donor_handler = await self._donor_vector_handler(donor, source, cat)
-        if donor_handler is None:
+        donor_ref = await self._donor_vector_handler(donor, source, cat)
+        if donor_ref is None:
             return None
+        # keep the donor cat alive for the whole copy: its finalizer shuts down the handler (closing the driver)
+        _donor_cat, donor_handler = donor_ref
         donor_source = IngestionSource(donor.agent_id, donor.chat_id, donor.name)
         try:
             points, _ = await donor_handler.get_all_tenant_points(
