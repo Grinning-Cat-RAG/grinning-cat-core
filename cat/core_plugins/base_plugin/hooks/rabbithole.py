@@ -5,8 +5,10 @@ Here is a collection of methods to hook into the RabbitHole execution pipeline.
 These hooks allow to intercept the uploaded documents at different places before they are saved into memory.
 
 """
+from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List
 from langchain_core.documents import Document
+from langchain_core.documents.base import Blob
 
 from cat import PointStruct, hook
 from cat.core_plugins.base_plugin.parsers import (
@@ -70,6 +72,32 @@ def rabbithole_instantiates_parsers(file_handlers: Dict, cat) -> Dict:
         "text/x-python": LanguageParser(language="python"),
     })
     return file_handlers
+
+
+@hook(priority=0)
+def rabbithole_converts_source_to_pdf(blob: Blob, workdir: Path, cat=None) -> Path | None:
+    """Convert a non-PDF source into a temporary PDF when a plugin supports it.
+
+    Fired before parsing a source that is not already a PDF. Plugins implementing conversion
+    (for example with LibreOffice) write the converted PDF inside the caller-owned ``workdir``
+    and return its path; the caller deletes ``workdir`` after parsing. Sources that must not
+    be converted (audio, video, JSON, Markdown, code) and no-op defaults return ``None``, so the
+    existing parser path is kept. The core stays project-agnostic: no conversion is performed
+    without a plugin.
+
+    Args:
+        blob: Blob
+            LangChain ``Blob`` with the source bytes, mimetype and path.
+        workdir: Path
+            Caller-owned temporary directory for conversion inputs and outputs.
+        cat: CheshireCat
+            Cheshire Cat instance (or ``lizard`` system caller).
+
+    Returns:
+        pdf_path: Path | None
+            Path to the converted PDF inside ``workdir``, or ``None`` when unsupported.
+    """
+    return None
 
 
 # Hook called just before rabbithole splits file content converted to LangChain Documents.

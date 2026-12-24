@@ -81,6 +81,8 @@ RUN apt-get update && \
         poppler-utils \
         tesseract-ocr \
         libgl1 \
+        libreoffice-nogui \
+        pandoc \
         mime-support && \
     rm -rf /var/lib/apt/lists/*
 
