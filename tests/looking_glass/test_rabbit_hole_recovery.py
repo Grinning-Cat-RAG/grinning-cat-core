@@ -50,9 +50,9 @@ def parses(monkeypatch):
     calls = []
     real = RabbitHole._parse_to_docs
 
-    async def counting(self, source, file_bytes, content_type):
+    async def counting(self, source, file_bytes, content_type, transaction=None):
         calls.append(source)
-        return await real(self, source, file_bytes, content_type)
+        return await real(self, source, file_bytes, content_type, transaction=transaction)
 
     monkeypatch.setattr(RabbitHole, "_parse_to_docs", counting)
     return calls
@@ -599,7 +599,7 @@ async def test_a_source_that_failed_upstream_is_left_alone_when_a_later_phase_ch
 ):
     plug_settings_phase(monkeypatch, cheshire_cat)
 
-    async def unreadable(self, source, file_bytes, content_type):
+    async def unreadable(self, source, file_bytes, content_type, transaction=None):
         raise ValueError("unreadable file")
 
     monkeypatch.setattr(RabbitHole, "_parse_to_docs", unreadable)

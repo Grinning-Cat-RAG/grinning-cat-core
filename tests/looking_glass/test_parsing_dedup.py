@@ -68,7 +68,7 @@ async def env(monkeypatch):
     rabbit_hole.stray = None
     calls = {"parse": 0}
 
-    async def fake_parse(self, source, file_bytes, content_type):
+    async def fake_parse(self, source, file_bytes, content_type, transaction=None):
         calls["parse"] += 1
         return (
             [Document(page_content=f"{source}-0", metadata={"page": 0}),
@@ -125,30 +125,31 @@ async def _json_value(db, key):
 
 
 async def test_a_cache_hit_copies_the_donor_without_parsing(env):
-    # prime the cache: the donor is parsed, its index written
-    assert (await env.run("donor.pdf")).status == "done"
+    # prime the cache: the donor is parsed, its index written (non-PDF: the copy keeps the images in memory)
+    key = await env.key_for("probe.txt")
+    assert (await env.run("donor.txt")).status == "done"
     assert env.calls["parse"] == 1
-    donor_docs, _ = chunks.read_chunks(env.file_manager, env.agent, None, "donor.pdf")
+    donor_docs, _ = chunks.read_chunks(env.file_manager, env.agent, None, "donor.txt")
 
     env.calls["parse"] = 0
-    result = await env.run("copy.pdf")
+    result = await env.run("copy.txt")
 
     assert result.status == "done"
     assert env.calls["parse"] == 0, "a cache hit must not call the parser"
     assert result.processed == len(donor_docs)
 
-    docs, images = chunks.read_chunks(env.file_manager, env.agent, None, "copy.pdf")
+    docs, images = chunks.read_chunks(env.file_manager, env.agent, None, "copy.txt")
     assert [d.page_content for d in docs] == [d.page_content for d in donor_docs]
-    assert all(d.metadata["source"] == "copy.pdf" for d in docs)
+    assert all(d.metadata["source"] == "copy.txt" for d in docs)
     assert all(d.metadata["hash"] == FILE_HASH for d in docs)
     assert images[0]["image_bytes"] == b"\x89PNG", "the donor's images are rewritten for the new source"
-    donor = await _json_value(env.db, env.key)
+    donor = await _json_value(env.db, key)
     assert donor is not None and isinstance(donor.get("created_at"), float)
     assert all(d.metadata.get("_reuse_origin_at") == donor["created_at"] for d in docs)
     assert all(d.metadata.get("_reuse_origin_key") for d in docs)
 
     pending = env.rabbit_hole._pending_chunks
-    assert pending is not None and pending[0] == "copy.pdf" and pending[3] == BYTES
+    assert pending is not None and pending[0] == "copy.txt" and pending[3] == BYTES
 
 
 async def test_a_cache_miss_parses_and_registers_the_donor(env):

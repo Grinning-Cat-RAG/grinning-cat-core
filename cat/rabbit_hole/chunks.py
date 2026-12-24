@@ -113,6 +113,18 @@ def write_chunks(file_manager, agent_id: str, chat_id: str | None, source: str, 
         raise IOError(f"Cannot store the chunks of {source}")
 
 
+def read_chunks_payload(
+    file_manager, agent_id: str, chat_id: str | None, source: str,
+) -> Tuple[List[Document], List[Dict]]:
+    """The stored chunks and image entries (without image bytes) of a source; ``FileNotFoundError`` when none."""
+    folder = owner_folder(agent_id, chat_id)
+    raw = file_manager.read_file(_name(source, ".json"), folder)
+    if raw is None:
+        raise FileNotFoundError(f"No chunks stored for {source}")
+    payload = json.loads(raw)
+    return [Document(**doc) for doc in payload["docs"]], list(payload.get("images", []))
+
+
 def read_chunks(file_manager, agent_id: str, chat_id: str | None, source: str) -> Tuple[List[Document], List[Dict]]:
     """The chunks and the images stored for a source; ``FileNotFoundError`` when there are none."""
     import base64
@@ -333,6 +345,51 @@ def copy_page_artifacts(
     return count
 
 
+def copy_pages_into_transaction(
+    source_file_manager,
+    source_agent_id: str,
+    source_chat_id: str | None,
+    source_name: str,
+    transaction: "ArtifactTransaction",
+) -> int:
+    """Stream-copy the page PDFs of a source into a target transaction, one page at a time.
+
+    Raises ``FileNotFoundError`` when the donor sidecar is missing/corrupt or a page is missing."""
+    source_folder = owner_folder(source_agent_id, source_chat_id)
+    count = read_page_count(source_file_manager, source_agent_id, source_chat_id, source_name)
+    if count is None:
+        raise FileNotFoundError(f"No page artifacts stored for {source_name}")
+    for page in range(1, count + 1):
+        data = source_file_manager.read_file(_name(source_name, _page_suffix(page)), source_folder)
+        if data is None:
+            raise FileNotFoundError(f"Page {page} of {source_name} is missing")
+        transaction.write_page(page, data)
+        data = None
+    return count
+
+
+def copy_images_into_transaction(
+    source_file_manager,
+    source_agent_id: str,
+    source_chat_id: str | None,
+    source_name: str,
+    image_entries: List[Dict],
+    transaction: "ArtifactTransaction",
+) -> List[Dict]:
+    """Stream-copy the stored images of a source into a target transaction, one image at a time.
+
+    ``image_entries`` are the stored image entries (without bytes); they are returned unchanged.
+    Raises ``FileNotFoundError`` when a referenced image file is missing."""
+    source_folder = owner_folder(source_agent_id, source_chat_id)
+    for index in range(len(image_entries)):
+        data = source_file_manager.read_file(_name(source_name, _image_suffix(index)), source_folder)
+        if data is None:
+            raise FileNotFoundError(f"The image {index} of {source_name} is missing")
+        transaction.write_image(index, data)
+        data = None
+    return image_entries
+
+
 class ArtifactTransaction:
     """Stage page PDFs, the page sidecar, images and chunks JSON, then swap them in only after success.
 
@@ -340,14 +397,21 @@ class ArtifactTransaction:
     touched until ``commit()``. ``abort()`` (or a write failure) removes the staging files and leaves the old artifacts
     intact. Used as a context manager it commits on success and aborts on an exception. Creating a transaction first
     cleans stale staging files of the same source left by a crashed run.
+
+    With ``page_artifacts=False`` (non-PDF sources) no page sidecar is written and old page artifacts are removed on
+    commit; with ``page_artifacts=True`` (the default) the sidecar is always written, including ``{"count": 0}`` for a
+    zero-page PDF.
     """
 
-    def __init__(self, file_manager, agent_id: str, chat_id: str | None, source: str):
+    def __init__(
+        self, file_manager, agent_id: str, chat_id: str | None, source: str, *, page_artifacts: bool = True,
+    ):
         self._file_manager = file_manager
         self._agent_id = agent_id
         self._chat_id = chat_id
         self._source = source
         self._folder = owner_folder(agent_id, chat_id)
+        self._page_artifacts = page_artifacts
         self._state = "open"
         self._pages: set[int] = set()
         self._images: set[int] = set()
@@ -381,6 +445,8 @@ class ArtifactTransaction:
     def write_page(self, page: int, data: bytes) -> None:
         """Stage the PDF bytes of a 1-based page."""
         self._require_open()
+        if not self._page_artifacts:
+            raise RuntimeError(f"Page artifacts are disabled for the transaction of {self._source}")
         if not isinstance(page, int) or isinstance(page, bool) or page < 1:
             raise ValueError("Page numbers are 1-based positive integers")
         self._stage_write(_staging_filename(self._source, _page_suffix(page)), data, f"page {page}")
@@ -427,18 +493,27 @@ class ArtifactTransaction:
             images = sorted(self._images)
             if images != list(range(len(images))):
                 raise ValueError(f"The staged images of {self._source} are not contiguous from 0")
-            sidecar_staged = _staging_filename(self._source, _PAGES_SUFFIX)
-            if not _write_artifact(
-                self._file_manager, self._folder, sidecar_staged, json.dumps({"count": len(pages)}),
-            ):
-                raise IOError(f"Cannot stage the page count of {self._source}")
-            files = [
-                (
-                    _staging_filename(self._source, _page_suffix(page)),
-                    _final_filename(self._source, _page_suffix(page)),
-                )
-                for page in pages
-            ]
+            staged_chunks = _staging_filename(self._source, ".json")
+            if _read_artifact(self._file_manager, self._folder, staged_chunks) is None:
+                # A file manager that keeps no files (e.g. DummyFileManager) accepts writes but stores nothing:
+                # there is nothing to swap, and the embedding reads the chunks from memory.
+                self._state = "committed"
+                return
+            files = []
+            if self._page_artifacts:
+                sidecar_staged = _staging_filename(self._source, _PAGES_SUFFIX)
+                if not _write_artifact(
+                    self._file_manager, self._folder, sidecar_staged, json.dumps({"count": len(pages)}),
+                ):
+                    raise IOError(f"Cannot stage the page count of {self._source}")
+                files += [
+                    (
+                        _staging_filename(self._source, _page_suffix(page)),
+                        _final_filename(self._source, _page_suffix(page)),
+                    )
+                    for page in pages
+                ]
+                files.append((sidecar_staged, _final_filename(self._source, _PAGES_SUFFIX)))
             files += [
                 (
                     _staging_filename(self._source, _image_suffix(index)),
@@ -446,14 +521,14 @@ class ArtifactTransaction:
                 )
                 for index in images
             ]
-            files += [
-                (_staging_filename(self._source, ".json"), _final_filename(self._source, ".json")),
-                (sidecar_staged, _final_filename(self._source, _PAGES_SUFFIX)),
-            ]
+            files.append((_staging_filename(self._source, ".json"), _final_filename(self._source, ".json")))
             new_finals = {final_name for _, final_name in files}
             old_pages = {name for _, name in _page_files(self._file_manager, self._folder, self._source)}
             old_images = {name for _, name in _stored_image_files(self._file_manager, self._folder, self._source)}
-            removals = sorted((old_pages | old_images) - new_finals)
+            old_sidecar = (
+                set() if self._page_artifacts else {_final_filename(self._source, _PAGES_SUFFIX)}
+            )
+            removals = sorted((old_pages | old_images | old_sidecar) - new_finals)
             _swap_names(self._file_manager, self._folder, self._source, files, removals)
             clean_stale_staging(self._file_manager, self._agent_id, self._chat_id, self._source)
             self._state = "committed"

@@ -402,7 +402,7 @@ def _mock_ingestion_pipeline(monkeypatch, cheshire_cat, state):
     save, the hooks and the notifications are stubbed out (the hooks answer
     nothing: the sources end in error after the parse, which is not observed).
     """
-    async def slow_parse_to_docs(self, source, file_bytes, content_type=None):
+    async def slow_parse_to_docs(self, source, file_bytes, content_type=None, transaction=None):
         state["active"] += 1
         state["entered"] += 1
         state["max_active"] = max(state["max_active"], state["active"])
@@ -497,7 +497,7 @@ async def test_ingest_file_saves_file_before_parsing(cheshire_cat, monkeypatch):
         order.append("save_file")
         saved_files.append((file_bytes, content_type, source, chat_id))
 
-    async def fake_parse_to_docs(self, source, file_bytes, content_type=None):
+    async def fake_parse_to_docs(self, source, file_bytes, content_type=None, transaction=None):
         order.append("parse")
         return [Document(page_content="x")], []
 
@@ -530,7 +530,7 @@ async def test_ingest_file_sets_processing_before_parse(cheshire_cat, monkeypatc
     async def fake_save_file(file_bytes, content_type, source, chat_id=None):
         order.append("save_file")
 
-    async def fake_parse_to_docs(self, source, file_bytes, content_type=None):
+    async def fake_parse_to_docs(self, source, file_bytes, content_type=None, transaction=None):
         row = await crud_ingestions.get_status(cheshire_cat.agent_key, None, source)
         order.append(("parse", row["status"], row["phase"]))
         return [Document(page_content="x")], []

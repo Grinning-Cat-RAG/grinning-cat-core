@@ -44,6 +44,15 @@ from cat.utils import SUFFIX_TO_CRYPT
 PHASE_PARSING_CHUNKING = "parsing_chunking"
 PHASE_EMBEDDING = "embedding"
 
+#: MIME types whose sources must have persisted page artifacts (PDF for now; converted non-PDFs extend this in todo 7).
+PAGE_REQUIRED_MIMETYPES = frozenset({"application/pdf"})
+
+
+def requires_page_artifacts(content_type: str | None) -> bool:
+    """Whether a source of this MIME type must have persisted page artifacts."""
+    normalized = (content_type or "").split(";")[0].strip().lower()
+    return normalized in PAGE_REQUIRED_MIMETYPES
+
 #: The metadata of a chunk set by the phases themselves (not the custom metadata of the upload).
 PHASE_METADATA = ("source", "when", "hash", "chat_id")
 
@@ -141,6 +150,13 @@ class IngestionPhase(ABC):
 
         None when the donor is not usable (e.g. another agent, for an artifact that belongs to an agent); raise
         ``ReuseStale`` when its artifacts no longer match the source's inputs, so the stale entry is dropped."""
+        return None
+
+    async def copy_guard(self, donor: ReuseDonor, source: IngestionSource, cat) -> None:
+        """Check the donor is usable before the engine's origin-fresh shortcut; raise ``ReuseStale`` when not.
+
+        The default accepts every donor; phases whose artifacts require extra files (e.g. page artifacts) override it
+        so a donor missing them is refused even when the source already holds a newer copy."""
         return None
 
     async def copy_origin(self, source: IngestionSource, cat) -> Tuple[str | None, float | None]:
@@ -327,16 +343,45 @@ class ParsingChunkingPhase(IngestionPhase):
             f"{self.id}:{_canonical(material)}:{content_type}:{file_hash}".encode()
         ).hexdigest()
 
+    async def _content_type(self, source: IngestionSource) -> str | None:
+        row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
+        return row.get("content_type") or mimetypes.guess_type(source.name)[0]
+
+    async def _require_donor_pages(self, donor: ReuseDonor, content_type: str | None, file_manager) -> None:
+        if not requires_page_artifacts(content_type):
+            return
+        count = await asyncio.to_thread(
+            chunks.read_page_count, file_manager, donor.agent_id, donor.chat_id, donor.name,
+        )
+        if count is None:
+            raise ReuseStale(f"the parse donor {donor.name} has no page artifacts")
+        pages = await asyncio.to_thread(
+            chunks.list_page_artifacts, file_manager, donor.agent_id, donor.chat_id, donor.name,
+        )
+        if len(pages) != count:
+            raise ReuseStale(f"the parse donor {donor.name} is missing page artifacts")
+
+    async def copy_guard(self, donor: ReuseDonor, source: IngestionSource, cat) -> None:
+        content_type = await self._content_type(source)
+        await self._require_donor_pages(donor, content_type, cat.file_manager)
+
     async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> PhaseResult | None:
         identity = await self._identity(source)
         if identity is None:
             return None
-        _, file_hash, file_bytes = identity
+        content_type, file_hash, file_bytes = identity
         file_manager = cat.file_manager
+        page_required = requires_page_artifacts(content_type)
+        await self._require_donor_pages(donor, content_type, file_manager)
         try:
-            docs, images = await asyncio.to_thread(
-                chunks.read_chunks, file_manager, donor.agent_id, donor.chat_id, donor.name,
-            )
+            if page_required:
+                docs, image_entries = await asyncio.to_thread(
+                    chunks.read_chunks_payload, file_manager, donor.agent_id, donor.chat_id, donor.name,
+                )
+            else:
+                docs, image_entries = await asyncio.to_thread(
+                    chunks.read_chunks, file_manager, donor.agent_id, donor.chat_id, donor.name,
+                )
         except Exception as e:  # noqa: BLE001 - a missing or corrupt donor is stale, never a failure of the phase
             raise ReuseStale(f"unreadable parse donor {donor.name}: {e}") from e
         # the donor's artifacts may have been overwritten by a later ingestion of its source (another hash): never copy
@@ -354,19 +399,38 @@ class ParsingChunkingPhase(IngestionPhase):
         origin = reuse_origin_metadata(donor)
         for doc in docs:
             doc.metadata.update(origin)
-        await asyncio.to_thread(chunks.delete_all, file_manager, source.agent_id, source.chat_id, source.name, True)
-        await asyncio.to_thread(
-            chunks.write_chunks, file_manager, source.agent_id, source.chat_id, source.name, docs, images,
+        transaction = chunks.ArtifactTransaction(
+            file_manager, source.agent_id, source.chat_id, source.name, page_artifacts=page_required,
         )
-        # the embedding of this run reads them from memory: a file manager may not keep files (e.g. the dummy one)
-        self.rabbit_hole._pending_chunks = (source.name, docs, images, file_bytes)
+        try:
+            if page_required:
+                try:
+                    await asyncio.to_thread(
+                        chunks.copy_pages_into_transaction,
+                        file_manager, donor.agent_id, donor.chat_id, donor.name, transaction,
+                    )
+                    await asyncio.to_thread(
+                        chunks.copy_images_into_transaction,
+                        file_manager, donor.agent_id, donor.chat_id, donor.name, image_entries, transaction,
+                    )
+                except FileNotFoundError as e:
+                    raise ReuseStale(f"the parse donor {donor.name} is missing artifacts: {e}") from e
+            await asyncio.to_thread(transaction.write_chunks, docs, image_entries)
+            await asyncio.to_thread(transaction.commit)
+        except Exception:
+            transaction.abort()
+            raise
+        if image_entries and not all("image_bytes" in image for image in image_entries):
+            self.rabbit_hole._pending_chunks = None
+        else:
+            self.rabbit_hole._pending_chunks = (source.name, docs, image_entries, file_bytes)
         log.info(f"Agent id: {source.agent_id}. Reused the parsing of {donor.name} for {source.name}.")
         return PhaseResult(status="done", processed=len(docs))
 
     async def copy_origin(self, source: IngestionSource, cat) -> Tuple[str | None, float | None]:
         try:
             docs, _ = await asyncio.to_thread(
-                chunks.read_chunks, cat.file_manager, source.agent_id, source.chat_id, source.name,
+                chunks.read_chunks_payload, cat.file_manager, source.agent_id, source.chat_id, source.name,
             )
         except Exception:  # noqa: BLE001 - no stored chunks means no known copy origin
             return None, None

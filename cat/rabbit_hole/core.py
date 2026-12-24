@@ -45,11 +45,17 @@ from cat.rabbit_hole.phases import (
     IngestionSource,
     PhaseGraphError,
     PhaseResult,
+    requires_page_artifacts,
     run_diagnosis_hook,
 )
 from cat.rabbit_hole.split import default_tokenizer, embedder_token_budget, split_oversized
 from cat.services.factory.embedder import embedding_size
 from cat.core_plugins.base_plugin.parsers import MimeTypeBasedParser
+from cat.core_plugins.base_plugin.parsers.pdf_streaming import (
+    reconstruct_pdf_documents,
+    resolve_pdf_page_provider,
+    stream_pdf_pages,
+)
 from cat.env import get_env_bool, get_env_int
 from cat.log import log
 from cat.services.factory.chunker import BaseChunker
@@ -158,6 +164,48 @@ def _has_image_payload(value: Any) -> bool:
     return False
 
 
+class _NullPageSink:
+    """A page sink that discards the one-page PDFs (direct ``_parse_to_docs`` calls without a transaction)."""
+
+    def write_page(self, page: int, data: bytes) -> None:
+        return None
+
+
+def _stream_pdf_documents(
+    source: str,
+    file_bytes: bytes,
+    provider,
+    transaction: chunks.ArtifactTransaction | None,
+) -> Tuple[List[Document], List[Dict]]:
+    """Stream a PDF page by page, staging pages/images and collecting only text Documents and image entries.
+
+    Runs synchronously (off the event loop via ``run_in_ingestion_executor``). Each image is staged immediately via
+    ``transaction.write_image`` and the returned entries carry no bytes/base64."""
+    sink = transaction if transaction is not None else _NullPageSink()
+    page_docs: List[Document] = []
+    image_entries: List[Dict] = []
+    image_index = 0
+    for output in stream_pdf_pages(file_bytes, provider, sink, metadata={"source": source}):
+        page_docs.extend(output.documents)
+        for image in output.images:
+            data = image.get("image_bytes")
+            if transaction is not None:
+                if data is None:
+                    raise ValueError(f"The image {image_index} of {source} has no bytes")
+                transaction.write_image(image_index, data)
+            image_entries.append({
+                key: value for key, value in image.items() if key not in ("image_bytes", "image_base64")
+            })
+            image_index += 1
+    return page_docs, image_entries
+
+
+def _is_text_document(doc: Document) -> bool:
+    """Whether a parsed Document carries text (image-only/empty elements are dropped before chunking)."""
+    content = getattr(doc, "page_content", None)
+    return isinstance(content, str) and bool(content.strip())
+
+
 #: The leading bytes expected for the file extensions the doctor can verify.
 _MAGIC_SIGNATURES: Dict[str, bytes] = {
     ".pdf": b"%PDF",
@@ -244,6 +292,62 @@ def _diagnose_source_integrity(
         findings.append(Finding(
             code="parsing.encrypted", severity="error",
             detail=f"The PDF source {source.name} is encrypted",
+        ))
+
+
+def _diagnose_page_artifacts(
+    source: IngestionSource,
+    row: Dict[str, Any],
+    file_manager,
+    folder: str,
+    findings: List[Finding],
+    io_errors: List[str],
+) -> None:
+    """Append page-artifact findings for page-required sources (legacy sources are reported, never reparsed)."""
+    content_type = row.get("content_type") or mimetypes.guess_type(source.name)[0]
+    if not requires_page_artifacts(content_type):
+        return
+    try:
+        count = chunks.read_page_count(file_manager, source.agent_id, source.chat_id, source.name)
+        page_files = chunks._page_files(file_manager, folder, source.name)
+    except OSError as e:
+        io_errors.append(f"reading the page artifacts: {e}")
+        return
+    if count is None:
+        if page_files:
+            findings.append(Finding(
+                code="parsing.pages_metadata_missing", severity="warning",
+                detail=(
+                    f"The source {source.name} has {len(page_files)} page files but its page count "
+                    f"sidecar is missing or corrupt"
+                ),
+                count=len(page_files),
+            ))
+        else:
+            findings.append(Finding(
+                code="parsing.pages_missing", severity="info",
+                detail=(
+                    f"No page artifacts stored for the source {source.name} "
+                    f"(legacy source; no backfill, reingest to create them)"
+                ),
+            ))
+        return
+    present = {number for number, _ in page_files}
+    missing = [number for number in range(1, count + 1) if number not in present]
+    if missing:
+        findings.append(Finding(
+            code="parsing.page_file_missing", severity="error",
+            detail=f"{len(missing)} of {count} page files are missing for the source {source.name}",
+            count=len(missing), expected=count,
+        ))
+    extra = sorted(number for number in present if number > count)
+    if extra:
+        findings.append(Finding(
+            code="parsing.page_count_mismatch", severity="warning",
+            detail=(
+                f"The source {source.name} has {len(extra)} page files beyond its page count {count}"
+            ),
+            count=len(extra), expected=count,
         ))
 
 
@@ -1225,18 +1329,32 @@ class RabbitHole:
         file_hash = hashlib.sha256(file_bytes).hexdigest()
         row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
         content_type = row.get("content_type") or mimetypes.guess_type(source.name)[0]
-
-        docs, images = await self._parse_to_docs(source.name, file_bytes, content_type)
-        if not docs:
-            return PhaseResult(status="error", reason=f"No valid chunks found in the file '{source.name}'.")
-
-        docs = await self._prepare_documents(docs, source.name, file_hash, row.get("metadata") or {}, source.chat_id)
-        await asyncio.to_thread(chunks.delete_all, file_manager, source.agent_id, source.chat_id, source.name, True)
-        await asyncio.to_thread(
-            chunks.write_chunks, file_manager, source.agent_id, source.chat_id, source.name, docs, images,
+        page_artifacts = requires_page_artifacts(content_type)
+        transaction = chunks.ArtifactTransaction(
+            file_manager, source.agent_id, source.chat_id, source.name, page_artifacts=page_artifacts,
         )
-        # the embedding of this run reads them from memory: a file manager may not keep files (e.g. the dummy one)
-        self._pending_chunks = (source.name, docs, images, file_bytes)
+        try:
+            docs, images = await self._parse_to_docs(
+                source.name, file_bytes, content_type, transaction=transaction,
+            )
+            if not docs:
+                transaction.abort()
+                return PhaseResult(status="error", reason=f"No valid chunks found in the file '{source.name}'.")
+
+            docs = await self._prepare_documents(
+                docs, source.name, file_hash, row.get("metadata") or {}, source.chat_id,
+            )
+            await asyncio.to_thread(transaction.write_chunks, docs, images)
+            await asyncio.to_thread(transaction.commit)
+        except Exception:
+            transaction.abort()
+            raise
+        # the embedding of this run reads them from memory only when the images carry their bytes (non-PDF path);
+        # streaming PDFs keep image references on disk until the embedding reads them back
+        if images and not all("image_bytes" in image for image in images):
+            self._pending_chunks = None
+        else:
+            self._pending_chunks = (source.name, docs, images, file_bytes)
         return PhaseResult(status="done", processed=len(docs))
 
     async def delete_parsing_chunking(self, source: IngestionSource, cat) -> None:
@@ -1282,6 +1400,7 @@ class RabbitHole:
 
         row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
         _diagnose_source_integrity(source, source_bytes, row, findings)
+        _diagnose_page_artifacts(source, row, file_manager, folder, findings, io_errors)
 
         raw = None
         chunks_read_failed = False
@@ -1850,7 +1969,8 @@ class RabbitHole:
         return _sanitize_filename(os.path.basename(file)), fb, mimetypes.guess_type(file)[0], False  # type: ignore[return-value]
 
     async def _parse_to_docs(
-        self, source: str, file_bytes: bytes, content_type: str | None
+        self, source: str, file_bytes: bytes, content_type: str | None,
+        transaction: chunks.ArtifactTransaction | None = None,
     ) -> Tuple[List[Document], List[Dict]]:
         """Parse resolved source bytes into Langchain `Document` chunks.
 
@@ -1858,10 +1978,15 @@ class RabbitHole:
         with the MIME-type based parser, propagates the source to every parsed document, collects the images
         extracted by multimodal parsers (if a multimodal embedder is active) and splits the documents in chunks.
 
+        For PDFs whose final handler implements the page-streaming protocol, the source is parsed one page at a time:
+        each one-page PDF is staged in ``transaction``, each image is staged immediately, only text Documents are
+        reconstructed and passed to the chunker, and the returned image entries carry no bytes/base64.
+
         Args:
             source (str): The source name of the file to be ingested.
             file_bytes (bytes): The raw bytes of the file to be ingested.
             content_type (str | None): The content type of the file.
+            transaction (chunks.ArtifactTransaction | None): The staging transaction for page/image artifacts.
 
         Returns:
             Tuple[List[Document], List[Dict]]: The list of chunked Langchain `Document` and the list of images
@@ -1869,10 +1994,14 @@ class RabbitHole:
         """
         fh = await self.cat.file_handlers()
         log.debug(f"Attempting to parse source: {source}. Detected MIME type: {content_type}. Available handlers: {list(fh.keys())}")
+        await self._send_notification_message("I'm parsing the content. Big content could require some minutes...")
+
+        provider = resolve_pdf_page_provider(fh, content_type)
+        if provider is not None:
+            return await self._parse_pdf_streaming(source, file_bytes, provider, transaction)
 
         # Load the bytes in the Blob schema and parse the content. Parser based on the mime type.
         # The parser is CPU/IO-bound (e.g. PyMuPDF on a large PDF): run it off the event loop.
-        await self._send_notification_message("I'm parsing the content. Big content could require some minutes...")
         super_docs = await run_in_ingestion_executor(
             lambda: MimeTypeBasedParser(handlers=fh).parse(
                 Blob(data=file_bytes, mimetype=content_type).from_data(data=file_bytes, mime_type=content_type, path=source)
@@ -1906,6 +2035,29 @@ class RabbitHole:
         # Split
         await self._send_notification_message("Parsing completed. Now let's go with reading process...")
         docs = await self._split_text(docs=super_docs)
+        return docs, images
+
+    async def _parse_pdf_streaming(
+        self, source: str, file_bytes: bytes, provider, transaction: chunks.ArtifactTransaction | None,
+    ) -> Tuple[List[Document], List[Dict]]:
+        """Parse a PDF page by page, staging pages/images and chunking only reconstructed text Documents."""
+        page_docs, images = await run_in_ingestion_executor(
+            _stream_pdf_documents, source, file_bytes, provider, transaction,
+        )
+        options = provider.pdf_streaming_options()
+        finalize = getattr(provider, "finalize_pdf_documents", None)
+        if callable(finalize):
+            finalized = await run_in_ingestion_executor(finalize, page_docs)
+            if finalized is not None:
+                page_docs = finalized
+        reconstructed = reconstruct_pdf_documents(page_docs, options, {"source": source})
+        for doc in reconstructed:
+            if isinstance(doc.metadata, dict):
+                doc.metadata.setdefault("source", source)
+        _strip_image_payload(reconstructed)
+        text_docs = [doc for doc in reconstructed if _is_text_document(doc)]
+        await self._send_notification_message("Parsing completed. Now let's go with reading process...")
+        docs = await self._split_text(docs=text_docs)
         return docs, images
 
     async def _prepare_documents(

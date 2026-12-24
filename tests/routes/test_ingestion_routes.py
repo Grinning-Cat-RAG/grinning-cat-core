@@ -248,9 +248,9 @@ async def test_retrying_a_failed_source_runs_only_its_failed_phases_and_their_de
     parsed = []
     real_parse = RabbitHole._parse_to_docs
 
-    async def counting(self, source, file_bytes, content_type):
+    async def counting(self, source, file_bytes, content_type, transaction=None):
         parsed.append(source)
-        return await real_parse(self, source, file_bytes, content_type)
+        return await real_parse(self, source, file_bytes, content_type, transaction=transaction)
 
     monkeypatch.setattr(RabbitHole, "_parse_to_docs", counting)
 
@@ -353,9 +353,9 @@ async def test_reingesting_a_source_runs_every_phase_again(cheshire_cat, files, 
     parsed = []
     real = RabbitHole._parse_to_docs
 
-    async def counting(self, source, file_bytes, content_type):
+    async def counting(self, source, file_bytes, content_type, transaction=None):
         parsed.append(source)
-        return await real(self, source, file_bytes, content_type)
+        return await real(self, source, file_bytes, content_type, transaction=transaction)
 
     await ingest(cheshire_cat)
     monkeypatch.setattr(RabbitHole, "_parse_to_docs", counting)

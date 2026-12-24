@@ -384,6 +384,14 @@ async def _copy_from_donor(
     donor = await _read_donor(entry, reuse_key=reuse_key)
     if donor is None or _same_source(donor, source):
         return None
+    try:
+        await phase.copy_guard(donor, source, cat)
+    except ReuseStale:
+        await _delete_donor(entry)
+        return None
+    except Exception as e:  # noqa: BLE001 - the dedup is an optimization, never a failure of the phase
+        log.warning(f"Agent id: {source.agent_id}. {phase.id} reuse guard skipped for {source.name}: {e}")
+        return None
     if reuse_key is not None and donor.created_at is not None:
         try:
             origin_key, origin_at = await phase.copy_origin(source, cat)

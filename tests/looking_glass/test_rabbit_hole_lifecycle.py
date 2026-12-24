@@ -123,12 +123,12 @@ def install(world: World, cheshire_cat, monkeypatch):
     real_parse = RabbitHole._parse_to_docs
     real_embed = RabbitHole._embed_documents
 
-    async def parse(self, source, file_bytes, content_type):
+    async def parse(self, source, file_bytes, content_type, transaction=None):
         fault = CURRENT["world"].faults.get(source)
         if fault == "parse":
             raise ValueError("unreadable file")
         CURRENT["world"].parsed.append(source)
-        parsed = await real_parse(self, source, file_bytes, content_type)
+        parsed = await real_parse(self, source, file_bytes, content_type, transaction=transaction)
         if fault == "row_gone":  # e.g. the chat of the source deleted while it is processed
             await crud_ingestions.delete_status(self.cat.agent_key, None, source)
         return parsed
