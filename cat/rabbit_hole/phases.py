@@ -420,10 +420,7 @@ class ParsingChunkingPhase(IngestionPhase):
         except Exception:
             transaction.abort()
             raise
-        if image_entries and not all("image_bytes" in image for image in image_entries):
-            self.rabbit_hole._pending_chunks = None
-        else:
-            self.rabbit_hole._pending_chunks = (source.name, docs, image_entries, file_bytes)
+        self.rabbit_hole._pending_chunks = (source.name, docs, image_entries, file_bytes)
         log.info(f"Agent id: {source.agent_id}. Reused the parsing of {donor.name} for {source.name}.")
         return PhaseResult(status="done", processed=len(docs))
 
@@ -554,7 +551,7 @@ class EmbeddingPhase(IngestionPhase):
         else:
             try:
                 docs, _ = await asyncio.to_thread(
-                    chunks.read_chunks, self.rabbit_hole.cat.file_manager,
+                    chunks.read_chunks_payload, self.rabbit_hole.cat.file_manager,
                     source.agent_id, source.chat_id, source.name,
                 )
             except Exception:  # noqa: BLE001 - no stored chunks: no dedup, the phase decides
@@ -568,7 +565,7 @@ class EmbeddingPhase(IngestionPhase):
             return list(pending[2] or [])
         try:
             _, images = await asyncio.to_thread(
-                chunks.read_chunks, cat.file_manager, source.agent_id, source.chat_id, source.name,
+                chunks.read_chunks_payload, cat.file_manager, source.agent_id, source.chat_id, source.name,
             )
         except Exception as e:  # noqa: BLE001 - no stored images: leave the donor's image_file
             log.warning(
@@ -616,16 +613,17 @@ class EmbeddingPhase(IngestionPhase):
             metadata["image_file"] = source.name
         else:
             new_image_file = self._derived_image_file_name(donor, source, donor_image_file, match)
-            image = self._image_for(match, images)
-            if image is None:
+            image, data = await self._image_for(match, images, source, cat)
+            if image is None or data is None:
                 log.warning(
                     f"Agent id: {source.agent_id}. Cannot find the extracted image for {donor_image_file} "
                     f"of {source.name}: keeping the donor image_file"
                 )
             else:
                 mime_type = image.get("image_mime_type") or mimetypes.guess_type(new_image_file)[0] or "image/jpeg"
-                await cat.save_file(image["image_bytes"], mime_type, new_image_file, source.chat_id)
+                await cat.save_file(data, mime_type, new_image_file, source.chat_id)
                 metadata["image_file"] = new_image_file
+                data = None
         page_content = payload.get("page_content")
         if isinstance(page_content, str) and page_content.startswith("[Image] "):
             payload["page_content"] = f"[Image] {source.name}"
@@ -649,17 +647,38 @@ class EmbeddingPhase(IngestionPhase):
         return f"{new_stem}{suffix}"
 
     @staticmethod
-    def _image_for(match, images: List[Dict]) -> Dict | None:
-        """The extracted image at the index in the donor file name, else the one matching its digest."""
+    async def _read_image_entry(index: int, images: List[Dict], source: IngestionSource, cat) -> Tuple[Dict, bytes | None]:
+        """The image entry at ``index`` and its bytes, read from the entry or one image at a time from ``.rabbithole``."""
+        if not 0 <= index < len(images):
+            return {}, None
+        entry = images[index] if isinstance(images[index], dict) else {}
+        data = entry.get("image_bytes")
+        if data is None:
+            data = await asyncio.to_thread(
+                chunks.read_image_bytes, cat.file_manager, source.agent_id, source.chat_id, source.name, index,
+            )
+        return entry, data
+
+    async def _image_for(self, match, images: List[Dict], source: IngestionSource, cat) -> Tuple[Dict, bytes | None]:
+        """The extracted image at the index in the donor file name, else the one matching its digest.
+
+        Reads one image at a time (entry bytes when present, else ``.rabbithole``); never loads every image at once."""
         index = int(match.group(1))
         digest = match.group(2)
-        if 0 <= index < len(images) and images[index].get("image_bytes"):
-            return images[index]
-        for image in images:
-            data = image.get("image_bytes")
-            if data and hashlib.sha256(data).hexdigest()[:8] == digest:
-                return image
-        return None
+        if 0 <= index < len(images) and isinstance(images[index], dict) and images[index].get("image_bytes"):
+            return images[index], images[index]["image_bytes"]
+        entry, data = await self._read_image_entry(index, images, source, cat)
+        if data is not None and hashlib.sha256(data).hexdigest()[:8] != digest:
+            entry, data = {}, None
+        if data is None:
+            for other in range(len(images)):
+                if other == index:
+                    continue
+                candidate_entry, candidate_data = await self._read_image_entry(other, images, source, cat)
+                if candidate_data is not None and hashlib.sha256(candidate_data).hexdigest()[:8] == digest:
+                    entry, data = candidate_entry, candidate_data
+                    break
+        return entry, data
 
     async def copy_origin(self, source: IngestionSource, cat) -> Tuple[str | None, float | None]:
         handler = cat.vector_memory_handler

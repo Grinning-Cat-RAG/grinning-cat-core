@@ -125,6 +125,19 @@ def read_chunks_payload(
     return [Document(**doc) for doc in payload["docs"]], list(payload.get("images", []))
 
 
+def read_image_bytes(
+    file_manager, agent_id: str, chat_id: str | None, source: str, index: int,
+) -> bytes | None:
+    """The stored bytes of the 0-based extracted image ``index`` of a source, or None when missing or invalid.
+
+    Reference-based entry points (embedding, image-point building and embedding dedup copy) read one image at a time
+    with this helper instead of loading every image through ``read_chunks``."""
+    if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+        return None
+    folder = owner_folder(agent_id, chat_id)
+    return file_manager.read_file(_name(source, _image_suffix(index)), folder)
+
+
 def read_chunks(file_manager, agent_id: str, chat_id: str | None, source: str) -> Tuple[List[Document], List[Dict]]:
     """The chunks and the images stored for a source; ``FileNotFoundError`` when there are none."""
     import base64

@@ -297,7 +297,7 @@ async def test_a_different_embedder_embeds_again(cheshire_cat, files, embeds, em
     assert await points_of(cheshire_cat, "b.txt")
 
 
-async def test_the_embedding_copy_saves_the_copies_own_image_files():
+async def test_the_embedding_copy_saves_the_copies_own_image_files(monkeypatch):
     agent = f"agent-{uuid4().hex}"
     file_manager = LocalFileManager()
     image_bytes = b"\xff\xd8\xff\xe0content-reuse-image"
@@ -360,6 +360,20 @@ async def test_the_embedding_copy_saves_the_copies_own_image_files():
         [Document(page_content="chunk", metadata={"hash": FILE_HASH, "source": copy_name})],
         [{"image_bytes": image_bytes, "image_mime_type": "image/jpeg"}],
     )
+
+    def fail_read_chunks(*args, **kwargs):
+        raise AssertionError("embedding copy must not load all images via read_chunks")
+
+    monkeypatch.setattr(chunks, "read_chunks", fail_read_chunks)
+    reads = []
+    real_read_image_bytes = getattr(chunks, "read_image_bytes", None)
+    if real_read_image_bytes is not None:
+        def tracked_read_image_bytes(*args, **kwargs):
+            reads.append(args[-1])
+            return real_read_image_bytes(*args, **kwargs)
+
+        monkeypatch.setattr(chunks, "read_image_bytes", tracked_read_image_bytes)
+
     donor_points = [
         PointStruct(
             id=uuid4().hex, vector=[0.1] * 4,
@@ -388,6 +402,7 @@ async def test_the_embedding_copy_saves_the_copies_own_image_files():
 
     assert result is not None and result.status == "done"
     assert saved == [(copy_image_file, None)], "only the derived image is saved, under the copy's own name"
+    assert reads == [0], "the copy reads the referenced image one at a time from .rabbithole"
     assert file_manager.read_file(copy_image_file, folder) == image_bytes
     assert file_manager.read_file(donor_image_file, folder) == image_bytes, "the donor's file stays"
     copy_points, _ = await cat.vector_memory_handler.get_all_tenant_points(

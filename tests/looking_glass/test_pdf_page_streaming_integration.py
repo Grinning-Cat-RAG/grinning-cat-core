@@ -497,7 +497,7 @@ async def test_parsing_chunking_commits_pdf_pages_and_chunks(tmp_path, monkeypat
     assert all(doc.page_content.strip() for doc in chunker.inputs[0])
 
 
-async def test_parsing_chunking_streaming_pdf_with_images_sets_pending_chunks_none(tmp_path, monkeypatch):
+async def test_parsing_chunking_streaming_pdf_keeps_reference_entries_in_pending_chunks(tmp_path, monkeypatch):
     files = _files(tmp_path)
     provider = FakePdfProvider(
         pages=[[Document(page_content=LONG_TEXT, metadata={"page_number": 1})]],
@@ -515,7 +515,13 @@ async def test_parsing_chunking_streaming_pdf_with_images_sets_pending_chunks_no
     assert chunks.read_page_count(files, "agent", None, "doc.pdf") == 1
     docs, images = chunks.read_chunks(files, "agent", None, "doc.pdf")
     assert docs and images[0]["image_bytes"] == b"img"
-    assert rabbit_hole._pending_chunks is None
+    pending = rabbit_hole._pending_chunks
+    assert pending is not None and pending[0] == "doc.pdf"
+    assert pending[2] == [{"image_mime_type": "image/png"}]
+    assert all("image_bytes" not in entry and "image_base64" not in entry for entry in pending[2])
+    assert files.read_file(
+        f".rabbithole/{chunks.source_id('doc.pdf')}.img0", "agent",
+    ) == b"img"
 
 
 async def test_parse_to_docs_stages_pages_before_split_and_abort_preserves_old_artifacts(tmp_path, monkeypatch):
@@ -774,7 +780,10 @@ async def test_copy_pdf_streams_pages_and_images_atomically(tmp_path, monkeypatc
     assert docs[0].metadata["source"] == "copy.pdf"
     assert docs[0].metadata["hash"] == file_hash
     assert [image["image_bytes"] for image in images] == [b"img0", b"img1"]
-    assert rabbit_hole._pending_chunks is None
+    pending = rabbit_hole._pending_chunks
+    assert pending is not None and pending[0] == "copy.pdf"
+    assert pending[2] == [{"image_mime_type": "image/png"}, {"image_mime_type": "image/jpeg"}]
+    assert all("image_bytes" not in entry and "image_base64" not in entry for entry in pending[2])
     assert not any(".staging." in name for name in _rabbit_hole_names(files))
     assert chunks.read_page(files, "agent", None, "donor.pdf", 1) == b"%PDF-page1"
 

@@ -1349,12 +1349,9 @@ class RabbitHole:
         except Exception:
             transaction.abort()
             raise
-        # the embedding of this run reads them from memory only when the images carry their bytes (non-PDF path);
-        # streaming PDFs keep image references on disk until the embedding reads them back
-        if images and not all("image_bytes" in image for image in images):
-            self._pending_chunks = None
-        else:
-            self._pending_chunks = (source.name, docs, images, file_bytes)
+        # The embedding of this run reads the chunks and image references from memory: non-PDF images carry their bytes,
+        # streaming PDFs carry image entries without bytes that the plugin reads one at a time from .rabbithole.
+        self._pending_chunks = (source.name, docs, images, file_bytes)
         return PhaseResult(status="done", processed=len(docs))
 
     async def delete_parsing_chunking(self, source: IngestionSource, cat) -> None:
@@ -1883,7 +1880,7 @@ class RabbitHole:
         else:
             try:
                 docs, images = await asyncio.to_thread(
-                    chunks.read_chunks, file_manager, source.agent_id, source.chat_id, source.name,
+                    chunks.read_chunks_payload, file_manager, source.agent_id, source.chat_id, source.name,
                 )
             except FileNotFoundError as e:
                 return PhaseResult(status="error", reason=str(e))
@@ -2095,7 +2092,10 @@ class RabbitHole:
         source_bytes: bytes | None,
         chat_id: str | None,
     ) -> List[PointStruct]:
-        """The points of the chunks (and of the images, built by the plugins), embedded with the active embedder."""
+        """The points of the chunks (and of the images, built by the plugins), embedded with the active embedder.
+
+        ``images`` holds reference-based entries: non-PDF entries may carry ``image_bytes``; streaming PDF entries carry
+        only metadata (no bytes/base64) and the multimodal plugin reads each image from ``.rabbithole`` one at a time."""
         plugin_manager = self.cat.plugin_manager
 
         # Finalize the document list so no chunk exceeds the active embedder's max_input_tokens, right before the
@@ -2163,8 +2163,9 @@ class RabbitHole:
             source (str): Source name to be added as a metadata. It can be a file name or an URL.
             file_hash (str | None): Optional hash of the source to be added as a metadata.
             metadata (Dict | None): Optional metadata to be stored with each chunk.
-            images (List[Dict] | None): Optional images extracted by multimodal parsers. Each entry has
-                ``image_base64``, ``image_bytes`` and ``image_mime_type`` keys.
+            images (List[Dict] | None): Optional images extracted by multimodal parsers. Each entry may carry
+                ``image_bytes``/``image_base64`` (non-PDF path) or be a reference entry read one image at a time from
+                ``.rabbithole`` (the stored chunks path).
             source_bytes (bytes | None): Optional raw bytes of the ingested source file. Used when the source
                 itself is an image: the file is embedded as a single whole-image point instead of the parser
                 sub-crops, and no derived file is created.

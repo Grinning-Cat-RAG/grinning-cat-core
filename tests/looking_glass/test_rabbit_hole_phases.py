@@ -1131,7 +1131,9 @@ async def test_the_embedding_reads_back_the_images_and_the_source_bytes(cheshire
     )
 
     assert result.status == "done"
-    assert seen["images"][0]["image_bytes"] == b"img" and seen["source_bytes"] == b"the source"
+    assert seen["images"] == [{"image_mime_type": "image/png"}]
+    assert "image_bytes" not in seen["images"][0] and "image_base64" not in seen["images"][0]
+    assert seen["source_bytes"] == b"the source"
 
 
 async def test_a_fresh_source_without_stored_points_is_processed_again(cheshire_cat, local_files):
