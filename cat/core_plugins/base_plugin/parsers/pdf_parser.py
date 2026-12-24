@@ -6,6 +6,11 @@ import pymupdf
 from langchain_core.document_loaders import BaseBlobParser
 from langchain_core.documents.base import Blob, Document
 
+from cat.core_plugins.base_plugin.parsers.pdf_streaming import (
+    DEFAULT_PAGES_DELIMITER,
+    PdfStreamingOptions,
+    reconstruct_pdf_documents,
+)
 from cat.log import log
 
 
@@ -21,9 +26,13 @@ class PyMuPDFParser(BaseBlobParser):
     large PDF cannot load every page at once. ``mode="single"`` is reconstructed from the same
     per-page Documents (join with ``pages_delimiter``, drop the per-page ``page``), so its output
     is identical to a single-run parse.
+
+    It also implements ``PdfPageProvider`` for streaming ingestion: ``pdf_streaming_options``
+    exposes the options above and ``parse_pdf_page`` parses one one-page PDF keeping the same
+    per-page Document contract.
     """
 
-    _DEFAULT_PAGES_DELIMITER = "\n\n"
+    _DEFAULT_PAGES_DELIMITER = DEFAULT_PAGES_DELIMITER
 
     def __init__(
         self,
@@ -75,13 +84,30 @@ class PyMuPDFParser(BaseBlobParser):
 
     def _reconstruct_document(self, page_docs: list[Document], metadata: dict) -> Document:
         """Rebuild the single-run Document from the page Documents, exactly as before."""
-        content = self._pages_delimiter.join(page.page_content.strip() for page in page_docs)
-        base_metadata = (
-            {key: value for key, value in page_docs[0].metadata.items() if key != "page"}
-            if page_docs
-            else metadata
+        options = PdfStreamingOptions(mode="single", pages_delimiter=self._pages_delimiter)
+        return reconstruct_pdf_documents(page_docs, options, metadata)[0]
+
+    def pdf_streaming_options(self) -> PdfStreamingOptions:
+        """Expose the parser options used by the page-streaming protocol."""
+        return PdfStreamingOptions(
+            mode=self._mode,
+            pages_delimiter=self._pages_delimiter,
+            text_kwargs=dict(self._text_kwargs),
+            password=self._password,
+            max_in_flight=self._max_in_flight,
         )
-        return Document(page_content=content, metadata=base_metadata)
+
+    def parse_pdf_page(
+        self, page_pdf: bytes, page_index: int, metadata: dict
+    ) -> tuple[list[Document], list[dict]]:
+        """Parse one one-page PDF into its text Document (``PyMuPDFParser`` extracts no images).
+
+        ``page_index`` is the 0-based index of the page in the original source PDF; the page
+        Document keeps the existing ``page`` metadata contract.
+        """
+        document = self._page_document(page_pdf, 0, metadata)
+        document.metadata["page"] = page_index
+        return [document], []
 
     def lazy_parse(self, blob: Blob) -> Iterator[Document]:
         with blob.as_bytes_io() as f:

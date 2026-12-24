@@ -34,6 +34,14 @@ class MimeTypeBasedParser(BaseBlobParser):
         self.handlers = handlers
         self.fallback_parser = fallback_parser
 
+    def handler_for(self, mimetype: Optional[str]) -> Optional[BaseBlobParser]:
+        """Return the parser for ``mimetype``: the registered handler, else the fallback, else None."""
+        if mimetype is None:
+            return None
+        if mimetype in self.handlers:
+            return self.handlers[mimetype]
+        return self.fallback_parser
+
     def lazy_parse(self, blob: Blob) -> Iterator[Document]:
         """Load documents from a blob."""
         mimetype = blob.mimetype
@@ -41,11 +49,8 @@ class MimeTypeBasedParser(BaseBlobParser):
         if mimetype is None:
             raise ValueError(f"{blob} does not have a mimetype.")
 
-        if mimetype in self.handlers:
-            handler = self.handlers[mimetype]
+        handler = self.handler_for(mimetype)
+        if handler is not None:
             yield from handler.lazy_parse(blob)
         else:
-            if self.fallback_parser is not None:
-                yield from self.fallback_parser.lazy_parse(blob)
-            else:
-                raise ValueError(f"Unsupported mime type: {mimetype}")
+            raise ValueError(f"Unsupported mime type: {mimetype}")
