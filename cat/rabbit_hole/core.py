@@ -51,6 +51,7 @@ from cat.rabbit_hole.phases import (
     is_image_mimetype,
     is_presentation_mimetype,
     keeps_original_parser,
+    normalize_content_type,
     requires_page_artifacts,
     run_diagnosis_hook,
 )
@@ -2056,7 +2057,12 @@ class RabbitHole:
         log.debug(f"Attempting to parse source: {source}. Detected MIME type: {content_type}. Available handlers: {list(fh.keys())}")
         await self._send_notification_message("I'm parsing the content. Big content could require some minutes...")
 
-        provider = resolve_pdf_page_provider(fh, content_type)
+        normalized_content_type = normalize_content_type(content_type)
+        provider = (
+            resolve_pdf_page_provider(fh, normalized_content_type)
+            if normalized_content_type == PDF_MIMETYPE
+            else None
+        )
         if provider is not None:
             return await self._parse_pdf_streaming(source, file_bytes, provider, transaction)
 

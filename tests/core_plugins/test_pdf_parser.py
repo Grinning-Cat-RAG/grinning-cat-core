@@ -443,6 +443,21 @@ def test_pdf_page_provider_resolves_from_final_file_handlers_mapping(tmp_path):
     assert resolve_pdf_page_provider({"text/plain": object()}, "application/pdf") is None
     assert resolve_pdf_page_provider({"application/pdf": object()}) is None
 
+    docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    streaming_non_pdf = PyMuPDFParser()
+    assert isinstance(streaming_non_pdf, PdfPageProvider)
+    mixed_handlers = {
+        "application/pdf": core_parser,
+        "text/plain": streaming_non_pdf,
+        docx_mime: streaming_non_pdf,
+    }
+    assert resolve_pdf_page_provider(mixed_handlers, "application/pdf") is core_parser
+    assert resolve_pdf_page_provider(mixed_handlers, "APPLICATION/PDF; charset=binary") is core_parser
+    assert resolve_pdf_page_provider(mixed_handlers, "text/plain") is None
+    assert resolve_pdf_page_provider(mixed_handlers, "TEXT/PLAIN; charset=utf-8") is None
+    assert resolve_pdf_page_provider(mixed_handlers, docx_mime) is None
+    assert resolve_pdf_page_provider(MimeTypeBasedParser({"text/plain": streaming_non_pdf}), "text/plain") is None
+
     wrapper = MimeTypeBasedParser({"application/pdf": fake}, fallback_parser=core_parser)
     assert wrapper.handler_for("application/pdf") is fake
     assert wrapper.handler_for("text/plain") is core_parser

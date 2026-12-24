@@ -75,6 +75,10 @@ class PdfPageProvider(Protocol):
     ) -> tuple[list[Document], list[dict]]: ...
 
 
+def _normalize_mimetype(mimetype: str | None) -> str:
+    return (mimetype or "").split(";")[0].strip().lower()
+
+
 def resolve_pdf_page_provider(
     file_handlers: Mapping[str, BaseBlobParser] | MimeTypeBasedParser,
     mimetype: str | None = PDF_MIMETYPE,
@@ -82,17 +86,31 @@ def resolve_pdf_page_provider(
     """Resolve the PDF page provider for ``mimetype`` from the final ``file_handlers`` mapping.
 
     Accepts either the final mapping (``mimetype -> parser``) or an object exposing
-    ``handler_for(mimetype)`` (``MimeTypeBasedParser``). Returns None when the MIME has no handler
-    or the handler does not implement the page provider protocol (e.g. a non-PDF parser or a PDF
-    override without streaming support).
+    ``handler_for(mimetype)`` (``MimeTypeBasedParser``). Only the PDF MIME is eligible: a
+    non-PDF MIME returns None even when its handler implements the page provider protocol
+    (e.g. a structured parser for docx/pptx/odt). Returns None when the MIME has no handler
+    or the handler does not implement the page provider protocol (e.g. a PDF override
+    without streaming support).
     """
     if not mimetype:
         return None
+    normalized = _normalize_mimetype(mimetype)
+    if normalized != PDF_MIMETYPE:
+        return None
     if isinstance(file_handlers, Mapping):
         handler = file_handlers.get(mimetype)
+        if handler is None:
+            handler = file_handlers.get(normalized)
+        if handler is None:
+            for key, candidate in file_handlers.items():
+                if _normalize_mimetype(key) == PDF_MIMETYPE:
+                    handler = candidate
+                    break
     else:
         handler_for = getattr(file_handlers, "handler_for", None)
         handler = handler_for(mimetype) if callable(handler_for) else None
+        if handler is None and normalized != mimetype and callable(handler_for):
+            handler = handler_for(normalized)
     if handler is None or not isinstance(handler, PdfPageProvider):
         return None
     return handler

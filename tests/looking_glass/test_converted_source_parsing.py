@@ -239,6 +239,73 @@ class ForbiddenPdfProvider:
         raise AssertionError("the configured PDF provider must not parse this source")
 
 
+class NonPdfStreamingParser(RecordingParser):
+    """A non-PDF MIME parser that also implements ``PdfPageProvider`` (e.g. UnstructuredParser)."""
+
+    def pdf_streaming_options(self):
+        raise AssertionError("non-PDF MIME handler must not be dispatched as a PDF page provider")
+
+    def parse_pdf_page(self, page_pdf, page_index, metadata):
+        raise AssertionError("non-PDF MIME handler must not be asked to parse a PDF page")
+
+
+@pytest.mark.parametrize(
+    "content_type,source_name",
+    [
+        pytest.param(DOCX_MIME, "doc.docx", id="docx"),
+        pytest.param(PPTX_MIME, "slides.pptx", id="pptx"),
+        pytest.param(ODT_MIME, "doc.odt", id="odt"),
+        pytest.param("text/plain", "note.txt", id="convertible-text"),
+        pytest.param("application/x-custom", "blob.custom", id="non-convertible"),
+    ],
+)
+async def test_non_pdf_mime_handler_implementing_pdf_page_provider_uses_original_parser(
+    tmp_path, content_type, source_name,
+):
+    files = _files(tmp_path)
+    parsed = Document(page_content=LONG_TEXT, metadata={"keep": "me"})
+    original = NonPdfStreamingParser([parsed])
+    provider = FakePdfProvider(pages=[[Document(page_content="PDF PROVIDER TEXT")]])
+    cat = FakeCat(
+        files,
+        handlers={content_type: original, "application/pdf": provider},
+        plugin_manager=FixedPluginManager(),
+    )
+    rabbit_hole = _rabbit_hole(cat)
+
+    docs, images = await rabbit_hole._parse_to_docs(source_name, b"raw source bytes", content_type)
+
+    assert provider.parse_calls == [], "a non-PDF MIME must never be PDF-page-streamed"
+    assert len(original.blobs) == 1
+    assert original.blobs[0].as_bytes() == b"raw source bytes"
+    assert original.blobs[0].mimetype == content_type
+    assert docs and docs[0].page_content == LONG_TEXT
+    assert docs[0].metadata["source"] == source_name
+    assert images == []
+
+
+async def test_pdf_mime_still_streams_through_pdf_page_provider(tmp_path):
+    files = _files(tmp_path)
+    provider = FakePdfProvider(
+        pages=[[Document(page_content=LONG_TEXT, metadata={"page_number": 1})]]
+    )
+    cat = FakeCat(
+        files,
+        handlers={"application/pdf": provider},
+        plugin_manager=FixedPluginManager(),
+    )
+    rabbit_hole = _rabbit_hole(cat)
+
+    docs, images = await rabbit_hole._parse_to_docs(
+        "doc.pdf", _pdf_bytes(["PDF PAGE ONE"]), "application/pdf",
+    )
+
+    assert [call[0] for call in provider.parse_calls] == [0]
+    assert docs and docs[0].page_content == LONG_TEXT
+    assert docs[0].metadata["source"] == "doc.pdf"
+    assert images == []
+
+
 class FakeEmbedder:
     max_input_tokens = 1000
     size = 1024
