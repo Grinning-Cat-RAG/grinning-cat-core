@@ -44,14 +44,86 @@ from cat.utils import SUFFIX_TO_CRYPT
 PHASE_PARSING_CHUNKING = "parsing_chunking"
 PHASE_EMBEDDING = "embedding"
 
-#: MIME types whose sources must have persisted page artifacts (PDF for now; converted non-PDFs extend this in todo 7).
-PAGE_REQUIRED_MIMETYPES = frozenset({"application/pdf"})
+#: MIME types of approved non-PDF sources that are converted to PDF for page streaming.
+CONVERTIBLE_DOCUMENT_MIMETYPES = frozenset({
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/rtf",
+    "text/rtf",
+    "application/x-rtf",
+    "text/html",
+    "application/xhtml+xml",
+    "text/plain",
+    "text/csv",
+    "application/csv",
+    "text/x-csv",
+})
+IMAGE_MIMETYPES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/pjpeg",
+    "image/gif",
+    "image/bmp",
+    "image/x-ms-bmp",
+    "image/x-bmp",
+    "image/tiff",
+    "image/tif",
+    "image/x-tiff",
+    "image/webp",
+})
+CONVERTIBLE_MIMETYPES = CONVERTIBLE_DOCUMENT_MIMETYPES | IMAGE_MIMETYPES
+PRESENTATION_MIMETYPES = frozenset({
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.presentation",
+})
+
+#: MIME types whose sources must have persisted page artifacts (PDF and every approved converted source).
+PAGE_REQUIRED_MIMETYPES = frozenset({"application/pdf"} | CONVERTIBLE_MIMETYPES)
+
+#: Per-MIME fallback: these formats still generate page PDFs from the converted document, but keep their dedicated
+#: parser for chunks/images (e.g. a structured format whose converted-PDF retrieval regressed in rag-eval).
+#: Empty by default: converted sources are parsed from the converted PDF.
+KEEP_ORIGINAL_PARSER_MIME_TYPES: frozenset[str] = frozenset()
+
+
+def normalize_content_type(content_type: str | None) -> str:
+    """The lower-cased MIME type without parameters."""
+    return (content_type or "").split(";")[0].strip().lower()
 
 
 def requires_page_artifacts(content_type: str | None) -> bool:
     """Whether a source of this MIME type must have persisted page artifacts."""
-    normalized = (content_type or "").split(";")[0].strip().lower()
-    return normalized in PAGE_REQUIRED_MIMETYPES
+    return normalize_content_type(content_type) in PAGE_REQUIRED_MIMETYPES
+
+
+def is_convertible_mimetype(content_type: str | None) -> bool:
+    """Whether an approved non-PDF source of this MIME type is converted to PDF for page streaming."""
+    return normalize_content_type(content_type) in CONVERTIBLE_MIMETYPES
+
+
+def is_image_mimetype(content_type: str | None) -> bool:
+    """Whether the source is an approved image (one-page PDF for the viewer, whole-image parser for chunks)."""
+    return normalize_content_type(content_type) in IMAGE_MIMETYPES
+
+
+def is_presentation_mimetype(content_type: str | None) -> bool:
+    """Whether the source is an approved presentation whose pages map to ``slide`` metadata."""
+    return normalize_content_type(content_type) in PRESENTATION_MIMETYPES
+
+
+def keeps_original_parser(content_type: str | None) -> bool:
+    """Whether this MIME type keeps its dedicated parser even when a converted PDF generates the page PDFs."""
+    normalized = normalize_content_type(content_type)
+    return any(normalized == normalize_content_type(item) for item in KEEP_ORIGINAL_PARSER_MIME_TYPES)
 
 #: The metadata of a chunk set by the phases themselves (not the custom metadata of the upload).
 PHASE_METADATA = ("source", "when", "hash", "chat_id")

@@ -29,6 +29,8 @@ class _PassThroughPluginManager:
         self.calls = []
 
     async def execute_hook(self, name, value, *args, caller=None):
+        if name == "rabbithole_converts_source_to_pdf":
+            return None
         self.calls.append(name)
         return value
 
@@ -85,9 +87,9 @@ async def test_characterization_non_pdf_parsing_keeps_image_bytes_in_pending(tmp
     rabbit_hole = RabbitHole()
     rabbit_hole.cat = cat
     rabbit_hole.stray = None
-    source = IngestionSource("agent", None, "doc.txt")
+    source = IngestionSource("agent", None, "doc.md")
     data = b"the same bytes " * 20
-    files.write_file(data, "doc.txt", "agent")
+    files.write_file(data, "doc.md", "agent")
     rabbit_hole._pending = (source.name, data)
 
     async def fake_parse(self, source_name, file_bytes, content_type, transaction=None):
@@ -97,7 +99,7 @@ async def test_characterization_non_pdf_parsing_keeps_image_bytes_in_pending(tmp
         )
 
     async def get_status(agent_id, chat_id, name):
-        return {"content_type": "text/plain", "metadata": {}}
+        return {"content_type": "text/markdown", "metadata": {}}
 
     monkeypatch.setattr(RabbitHole, "_parse_to_docs", fake_parse)
     monkeypatch.setattr(crud_ingestions, "get_status", get_status)
@@ -106,13 +108,13 @@ async def test_characterization_non_pdf_parsing_keeps_image_bytes_in_pending(tmp
 
     assert result.status == "done"
     pending = rabbit_hole._pending_chunks
-    assert pending is not None and pending[0] == "doc.txt"
+    assert pending is not None and pending[0] == "doc.md"
     assert pending[2] == [{"image_bytes": b"img", "image_mime_type": "image/png"}]
-    assert chunks.read_page_count(files, "agent", None, "doc.txt") is None
-    assert chunks.list_page_artifacts(files, "agent", None, "doc.txt") == []
-    assert files.read_file(f".rabbithole/{chunks.source_id('doc.txt')}.img0", "agent") == b"img"
+    assert chunks.read_page_count(files, "agent", None, "doc.md") is None
+    assert chunks.list_page_artifacts(files, "agent", None, "doc.md") == []
+    assert files.read_file(f".rabbithole/{chunks.source_id('doc.md')}.img0", "agent") == b"img"
 
     await rabbit_hole.delete_parsing_chunking(source, cat)
 
-    assert chunks._stored(files, "agent", "doc.txt") == []
+    assert chunks._stored(files, "agent", "doc.md") == []
     assert "rabbithole_deletes_source_images" in plugin_manager.calls

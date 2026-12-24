@@ -7,11 +7,13 @@ import math
 import mimetypes
 import os
 import re
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from io import BytesIO
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Tuple
 
 from httpx import AsyncClient
@@ -45,6 +47,10 @@ from cat.rabbit_hole.phases import (
     IngestionSource,
     PhaseGraphError,
     PhaseResult,
+    is_convertible_mimetype,
+    is_image_mimetype,
+    is_presentation_mimetype,
+    keeps_original_parser,
     requires_page_artifacts,
     run_diagnosis_hook,
 )
@@ -52,6 +58,8 @@ from cat.rabbit_hole.split import default_tokenizer, embedder_token_budget, spli
 from cat.services.factory.embedder import embedding_size
 from cat.core_plugins.base_plugin.parsers import MimeTypeBasedParser
 from cat.core_plugins.base_plugin.parsers.pdf_streaming import (
+    PDF_MIMETYPE,
+    PdfStreamingOptions,
     reconstruct_pdf_documents,
     resolve_pdf_page_provider,
     stream_pdf_pages,
@@ -171,9 +179,64 @@ class _NullPageSink:
         return None
 
 
+class _NoopPdfProvider:
+    """A page provider that classifies pages without parsing them (page artifacts only: image/fallback paths)."""
+
+    def pdf_streaming_options(self) -> PdfStreamingOptions:
+        return PdfStreamingOptions(mode="page")
+
+    def parse_pdf_page(self, page_pdf: bytes, page_index: int, metadata: dict[str, Any]):
+        return [], []
+
+
+def _converted_pdf_path(converted: Any, workdir: Path, source: str) -> Path | None:
+    """Validate the conversion hook result: ``None``, or a PDF file inside the caller-owned ``workdir``.
+
+    The hook dispatcher treats the first argument as the chain carrier, so a no-op/conversion-unsupported hook returns
+    the input ``Blob`` (or another non-path value) rather than ``None``: only a path-like result means a conversion.
+    """
+    if converted is None or not isinstance(converted, (str, os.PathLike)) or not str(converted):
+        return None
+    path = Path(converted)
+    if not path.is_absolute():
+        path = workdir / path
+    resolved = path.resolve()
+    if not resolved.is_relative_to(workdir.resolve()):
+        raise ValueError(
+            f"The conversion hook returned a path outside the conversion workdir for {source}: {path}"
+        )
+    if not resolved.is_file():
+        raise FileNotFoundError(f"The conversion hook did not produce a PDF for {source}: {path}")
+    return resolved
+
+
+def _slide_number(metadata: Any) -> int | None:
+    """The 1-based slide number of a converted presentation Document (``page_number`` or 0-based ``page``)."""
+    if not isinstance(metadata, dict):
+        return None
+    page_number = metadata.get("page_number")
+    if isinstance(page_number, int) and not isinstance(page_number, bool) and page_number >= 1:
+        return page_number
+    page = metadata.get("page")
+    if isinstance(page, int) and not isinstance(page, bool) and page >= 0:
+        return page + 1
+    return None
+
+
+def _apply_slide_metadata(documents: List[Document]) -> None:
+    """Set ``slide`` from the page number on converted presentation Documents (preserving per-slide chunking)."""
+    for doc in documents:
+        metadata = getattr(doc, "metadata", None)
+        if not isinstance(metadata, dict):
+            continue
+        slide = _slide_number(metadata)
+        if slide is not None:
+            metadata["slide"] = slide
+
+
 def _stream_pdf_documents(
     source: str,
-    file_bytes: bytes,
+    pdf_source: bytes | str | os.PathLike[str],
     provider,
     transaction: chunks.ArtifactTransaction | None,
 ) -> Tuple[List[Document], List[Dict]]:
@@ -185,7 +248,7 @@ def _stream_pdf_documents(
     page_docs: List[Document] = []
     image_entries: List[Dict] = []
     image_index = 0
-    for output in stream_pdf_pages(file_bytes, provider, sink, metadata={"source": source}):
+    for output in stream_pdf_pages(pdf_source, provider, sink, metadata={"source": source}):
         page_docs.extend(output.documents)
         for image in output.images:
             data = image.get("image_bytes")
@@ -1997,11 +2060,22 @@ class RabbitHole:
         if provider is not None:
             return await self._parse_pdf_streaming(source, file_bytes, provider, transaction)
 
+        if is_convertible_mimetype(content_type):
+            return await self._parse_converted_source(source, file_bytes, content_type, fh, transaction)
+
+        return await self._parse_original_source(source, file_bytes, content_type, fh)
+
+    async def _parse_original_source(
+        self, source: str, file_bytes: bytes, content_type: str | None, file_handlers: Dict[str, Any],
+    ) -> Tuple[List[Document], List[Dict]]:
+        """Parse the source with its own MIME handler (no conversion), collect images, strip payloads and split."""
         # Load the bytes in the Blob schema and parse the content. Parser based on the mime type.
         # The parser is CPU/IO-bound (e.g. PyMuPDF on a large PDF): run it off the event loop.
         super_docs = await run_in_ingestion_executor(
-            lambda: MimeTypeBasedParser(handlers=fh).parse(
-                Blob(data=file_bytes, mimetype=content_type).from_data(data=file_bytes, mime_type=content_type, path=source)
+            lambda: MimeTypeBasedParser(handlers=file_handlers).parse(
+                Blob(data=file_bytes, mimetype=content_type).from_data(
+                    data=file_bytes, mime_type=content_type, path=source,
+                )
             )
         )
 
@@ -2034,12 +2108,49 @@ class RabbitHole:
         docs = await self._split_text(docs=super_docs)
         return docs, images
 
+    async def _parse_converted_source(
+        self, source: str, file_bytes: bytes, content_type: str, file_handlers: Dict[str, Any],
+        transaction: chunks.ArtifactTransaction | None,
+    ) -> Tuple[List[Document], List[Dict]]:
+        """Convert an approved non-PDF source to a temporary PDF and parse/stream it, deleting the workdir."""
+        with tempfile.TemporaryDirectory(prefix="cat-pdf-convert-") as tmp:
+            workdir = Path(tmp)
+            blob = Blob.from_data(data=file_bytes, mime_type=content_type, path=source)
+            converted = await self.cat.plugin_manager.execute_hook(
+                "rabbithole_converts_source_to_pdf", blob, workdir, caller=self._resolve_caller(False),
+            )
+            converted_path = _converted_pdf_path(converted, workdir, source)
+            if converted_path is None:
+                return await self._parse_original_source(source, file_bytes, content_type, file_handlers)
+            if is_image_mimetype(content_type) or keeps_original_parser(content_type):
+                await self._stage_pdf_artifacts(converted_path, source, transaction)
+                return await self._parse_original_source(source, file_bytes, content_type, file_handlers)
+            provider = resolve_pdf_page_provider(file_handlers, PDF_MIMETYPE)
+            if provider is None:
+                raise RuntimeError(
+                    f"Cannot parse the converted PDF of {source}: no PDF page-streaming provider is registered"
+                )
+            return await self._parse_pdf_streaming(
+                source, converted_path, provider, transaction,
+                presentation=is_presentation_mimetype(content_type),
+            )
+
+    async def _stage_pdf_artifacts(
+        self, pdf_path: Path, source: str, transaction: chunks.ArtifactTransaction | None,
+    ) -> None:
+        """Stage the page PDF artifacts of a converted document without parsing its text/images."""
+        sink = transaction if transaction is not None else _NullPageSink()
+        await run_in_ingestion_executor(
+            lambda: list(stream_pdf_pages(pdf_path, _NoopPdfProvider(), sink, metadata={"source": source}))
+        )
+
     async def _parse_pdf_streaming(
-        self, source: str, file_bytes: bytes, provider, transaction: chunks.ArtifactTransaction | None,
+        self, source: str, pdf_source: bytes | str | os.PathLike[str], provider,
+        transaction: chunks.ArtifactTransaction | None, *, presentation: bool = False,
     ) -> Tuple[List[Document], List[Dict]]:
         """Parse a PDF page by page, staging pages/images and chunking only reconstructed text Documents."""
         page_docs, images = await run_in_ingestion_executor(
-            _stream_pdf_documents, source, file_bytes, provider, transaction,
+            _stream_pdf_documents, source, pdf_source, provider, transaction,
         )
         options = provider.pdf_streaming_options()
         finalize = getattr(provider, "finalize_pdf_documents", None)
@@ -2047,7 +2158,17 @@ class RabbitHole:
             finalized = await run_in_ingestion_executor(finalize, page_docs)
             if finalized is not None:
                 page_docs = finalized
-        reconstructed = reconstruct_pdf_documents(page_docs, options, {"source": source})
+        if presentation:
+            _apply_slide_metadata(page_docs)
+            # A converted presentation keeps one Document per page: joining pages in single mode would lose the
+            # slide boundaries the chunkers rely on (and map every chunk to the first slide).
+            reconstructed = (
+                reconstruct_pdf_documents(page_docs, options, {"source": source})
+                if options.mode == "page" else list(page_docs)
+            )
+            _apply_slide_metadata(reconstructed)
+        else:
+            reconstructed = reconstruct_pdf_documents(page_docs, options, {"source": source})
         for doc in reconstructed:
             if isinstance(doc.metadata, dict):
                 doc.metadata.setdefault("source", source)

@@ -37,6 +37,8 @@ class PassThroughPluginManager:
     """The only hooks the built-in phases call: they return their value untouched."""
 
     async def execute_hook(self, name, value, *args, caller=None):
+        if name == "rabbithole_converts_source_to_pdf":
+            return None
         return value
 
 

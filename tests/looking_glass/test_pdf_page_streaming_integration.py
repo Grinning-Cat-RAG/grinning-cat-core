@@ -70,6 +70,8 @@ class PassThroughPluginManager:
         self.images = images
 
     async def execute_hook(self, name, value, *args, caller=None):
+        if name == "rabbithole_converts_source_to_pdf":
+            return None
         self.calls.append((name, value, args))
         if name == "rabbithole_collects_document_images" and self.images is not None:
             return list(self.images)
@@ -937,16 +939,16 @@ async def test_diagnose_parsing_chunking_reports_page_findings_and_legacy_skip(t
     assert finding.severity == "warning"
     assert (finding.count, finding.expected) == (1, 2)
 
-    non_pdf = IngestionSource("agent", None, "plain.txt")
-    chunks.write_source_bytes(files, "agent", None, "plain.txt", b"plain source")
+    non_pdf = IngestionSource("agent", None, "plain.md")
+    chunks.write_source_bytes(files, "agent", None, "plain.md", b"plain source")
     chunks.write_chunks(
-        files, "agent", None, "plain.txt",
+        files, "agent", None, "plain.md",
         [Document(page_content=CLEAN_A, metadata={
-            "source": "plain.txt", "hash": hashlib.sha256(b"plain source").hexdigest(),
+            "source": "plain.md", "hash": hashlib.sha256(b"plain source").hexdigest(),
         })],
         [],
     )
-    _patch_status(monkeypatch, "text/plain")
+    _patch_status(monkeypatch, "text/markdown")
     diagnosis = await rabbit_hole.diagnose_parsing_chunking(non_pdf, cat)
     assert not any(finding.code.startswith("parsing.page") for finding in diagnosis.findings)
 
@@ -956,6 +958,10 @@ def test_requires_page_artifacts_predicate_is_shared_and_extensible():
     assert callable(predicate)
     assert predicate("application/pdf") is True
     assert predicate("application/pdf; charset=utf-8") is True
-    assert predicate("text/plain") is False
+    assert predicate("text/plain") is True
+    assert predicate("application/vnd.openxmlformats-officedocument.wordprocessingml.document") is True
+    assert predicate("image/png") is True
+    assert predicate("text/markdown") is False
     assert predicate(None) is False
     assert "application/pdf" in phases_module.PAGE_REQUIRED_MIMETYPES
+    assert "text/plain" in phases_module.PAGE_REQUIRED_MIMETYPES

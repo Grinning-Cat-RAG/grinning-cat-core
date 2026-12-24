@@ -26,7 +26,7 @@ from cat.rabbit_hole.phases import (
 )
 from cat.services.memory.models import Record
 
-SOURCE = IngestionSource(agent_id="agent1", chat_id=None, name="doc.txt")
+SOURCE = IngestionSource(agent_id="agent1", chat_id=None, name="doc.md")
 
 
 @pytest.fixture(autouse=True)
@@ -141,7 +141,7 @@ class FakeCat:
         self.vector_memory_handler = vector_memory_handler or FakeVectorHandler()
 
 
-def _metadata(data=b"source bytes", source_name="doc.txt"):
+def _metadata(data=b"source bytes", source_name="doc.md"):
     return {"source": source_name, "hash": hashlib.sha256(data).hexdigest()}
 
 
@@ -639,7 +639,7 @@ async def test_embedding_diagnosis_fires_the_hook_with_the_embedding_phase(monke
 
 # --- extended source, text and chunk-quality diagnostics (v1.1) -------------------------------------------------
 
-def _doc_for(text, *, data=b"source bytes", source_name="doc.txt", **extra):
+def _doc_for(text, *, data=b"source bytes", source_name="doc.md", **extra):
     metadata = {**_metadata(data, source_name), **extra}
     return {"page_content": text, "metadata": metadata}
 

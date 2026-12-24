@@ -64,6 +64,8 @@ class PassThroughPluginManager:
         self.images = images
 
     async def execute_hook(self, name, value, *args, caller=None):
+        if name == "rabbithole_converts_source_to_pdf":
+            return None
         self.calls.append((name, value, args))
         if name == "rabbithole_collects_document_images" and self.images is not None:
             return list(self.images)
@@ -125,7 +127,7 @@ async def test_characterization_non_pdf_parse_to_docs_path(tmp_path):
     chunker = RecordingChunker()
     cat = FakeCat(
         files,
-        handlers={"text/plain": FakeParser([parsed_doc])},
+        handlers={"text/markdown": FakeParser([parsed_doc])},
         chunker=chunker,
         plugin_manager=plugin_manager,
     )
@@ -133,13 +135,13 @@ async def test_characterization_non_pdf_parse_to_docs_path(tmp_path):
     rabbit_hole.cat = cat
     rabbit_hole.stray = None
 
-    docs, returned_images = await rabbit_hole._parse_to_docs("doc.txt", b"hello world", "text/plain")
+    docs, returned_images = await rabbit_hole._parse_to_docs("doc.md", b"hello world", "text/markdown")
 
     assert returned_images == images
     assert [name for name, *_ in plugin_manager.calls].count("rabbithole_collects_document_images") == 1
     assert len(chunker.inputs) == 1
     chunker_doc = chunker.inputs[0][0]
-    assert chunker_doc.metadata["source"] == "doc.txt"
+    assert chunker_doc.metadata["source"] == "doc.md"
     assert "image_base64" not in chunker_doc.metadata
     assert chunker_doc.metadata["keep"] == "me"
     assert docs and docs[0].page_content == LONG_TEXT
@@ -152,9 +154,9 @@ async def test_characterization_parsing_chunking_non_pdf_writes_chunks_and_pendi
     rabbit_hole = RabbitHole()
     rabbit_hole.cat = cat
     rabbit_hole.stray = None
-    source = IngestionSource("agent", None, "doc.txt")
+    source = IngestionSource("agent", None, "doc.md")
     data = b"the same bytes " * 20
-    files.write_file(data, "doc.txt", "agent")
+    files.write_file(data, "doc.md", "agent")
     rabbit_hole._pending = (source.name, data)
 
     async def fake_parse(self, source_name, file_bytes, content_type, transaction=None):
@@ -164,7 +166,7 @@ async def test_characterization_parsing_chunking_non_pdf_writes_chunks_and_pendi
         )
 
     async def get_status(agent_id, chat_id, name):
-        return {"content_type": "text/plain", "metadata": {}}
+        return {"content_type": "text/markdown", "metadata": {}}
 
     monkeypatch.setattr(RabbitHole, "_parse_to_docs", fake_parse)
     monkeypatch.setattr(crud_ingestions, "get_status", get_status)
@@ -172,13 +174,13 @@ async def test_characterization_parsing_chunking_non_pdf_writes_chunks_and_pendi
     result = await rabbit_hole._parsing_chunking(source)
 
     assert result.status == "done"
-    docs, images = chunks.read_chunks(files, "agent", None, "doc.txt")
+    docs, images = chunks.read_chunks(files, "agent", None, "doc.md")
     assert docs and docs[0].page_content == LONG_TEXT
     assert images[0]["image_bytes"] == b"img"
     assert rabbit_hole._pending_chunks is not None
-    assert rabbit_hole._pending_chunks[0] == "doc.txt"
-    assert chunks.read_page_count(files, "agent", None, "doc.txt") is None
-    assert chunks.list_page_artifacts(files, "agent", None, "doc.txt") == []
+    assert rabbit_hole._pending_chunks[0] == "doc.md"
+    assert chunks.read_page_count(files, "agent", None, "doc.md") is None
+    assert chunks.list_page_artifacts(files, "agent", None, "doc.md") == []
 
 
 async def test_characterization_copy_delete_diagnose_non_pdf(tmp_path, monkeypatch):
@@ -191,45 +193,45 @@ async def test_characterization_copy_delete_diagnose_non_pdf(tmp_path, monkeypat
     phase = ParsingChunkingPhase(rabbit_hole)
     data = b"the same bytes " * 20
     file_hash = hashlib.sha256(data).hexdigest()
-    copy = IngestionSource("agent", None, "copy.txt")
-    chunks.write_source_bytes(files, "agent", None, "copy.txt", data)
+    copy = IngestionSource("agent", None, "copy.md")
+    chunks.write_source_bytes(files, "agent", None, "copy.md", data)
     chunks.write_chunks(
-        files, "agent", None, "donor.txt",
-        [Document(page_content=LONG_TEXT, metadata={"hash": file_hash, "source": "donor.txt"})],
+        files, "agent", None, "donor.md",
+        [Document(page_content=LONG_TEXT, metadata={"hash": file_hash, "source": "donor.md"})],
         [{"image_bytes": b"img", "image_mime_type": "image/png"}],
     )
 
     async def get_status(agent_id, chat_id, name):
-        return {"content_type": "text/plain", "metadata": {}}
+        return {"content_type": "text/markdown", "metadata": {}}
 
     monkeypatch.setattr(crud_ingestions, "get_status", get_status)
 
-    result = await phase.copy(ReuseDonor("agent", None, "donor.txt"), copy, cat)
+    result = await phase.copy(ReuseDonor("agent", None, "donor.md"), copy, cat)
 
     assert result is not None and result.status == "done"
-    docs, images = chunks.read_chunks(files, "agent", None, "copy.txt")
-    assert docs[0].metadata["source"] == "copy.txt"
+    docs, images = chunks.read_chunks(files, "agent", None, "copy.md")
+    assert docs[0].metadata["source"] == "copy.md"
     assert docs[0].metadata["hash"] == file_hash
     assert images[0]["image_bytes"] == b"img"
     assert rabbit_hole._pending_chunks is not None
-    assert rabbit_hole._pending_chunks[0] == "copy.txt"
+    assert rabbit_hole._pending_chunks[0] == "copy.md"
 
     await rabbit_hole.delete_parsing_chunking(copy, cat)
 
     with pytest.raises(FileNotFoundError):
-        chunks.read_chunks(files, "agent", None, "copy.txt")
-    assert chunks.read_source_bytes(files, "agent", None, "copy.txt") is None
+        chunks.read_chunks(files, "agent", None, "copy.md")
+    assert chunks.read_source_bytes(files, "agent", None, "copy.md") is None
     assert any(name == "rabbithole_deletes_source_images" for name, *_ in plugin_manager.calls)
 
-    clean = IngestionSource("agent", None, "clean.txt")
+    clean = IngestionSource("agent", None, "clean.md")
     clean_data = b"clean source bytes"
     clean_hash = hashlib.sha256(clean_data).hexdigest()
-    files.write_file(clean_data, "clean.txt", "agent")
+    files.write_file(clean_data, "clean.md", "agent")
     chunks.write_chunks(
-        files, "agent", None, "clean.txt",
+        files, "agent", None, "clean.md",
         [
-            Document(page_content=CLEAN_A, metadata={"source": "clean.txt", "hash": clean_hash}),
-            Document(page_content=CLEAN_B, metadata={"source": "clean.txt", "hash": clean_hash}),
+            Document(page_content=CLEAN_A, metadata={"source": "clean.md", "hash": clean_hash}),
+            Document(page_content=CLEAN_B, metadata={"source": "clean.md", "hash": clean_hash}),
         ],
         [],
     )
