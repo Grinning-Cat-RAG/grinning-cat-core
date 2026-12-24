@@ -1,7 +1,6 @@
 import os
 from io import BytesIO
 from typing import Dict, List, Tuple
-import pymupdf
 from fastapi import APIRouter, BackgroundTasks, Body
 from pydantic import BaseModel
 from starlette.responses import Response, StreamingResponse
@@ -10,7 +9,7 @@ from cat.auth.connection import AuthorizedInfo
 from cat.auth.permissions import AuthPermission, AuthResource, check_permissions
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.exceptions import CustomConflictException, CustomNotFoundException, CustomValidationException
-from cat.rabbit_hole import DELETE_WAIT_SECONDS, SourceBusy
+from cat.rabbit_hole import DELETE_WAIT_SECONDS, SourceBusy, chunks
 from cat.routes.routes_utils import (
     GetSettingResponse,
     GetSettingsResponse,
@@ -121,24 +120,11 @@ async def get_attributes(
     return FileManagerAttributes(files=list_files, size=sum(file.size for file in list_files))
 
 
-PDF_PAGE_DEFAULT_DPI = 150
-PDF_PAGE_MIN_DPI = 30
-PDF_PAGE_MAX_DPI = 600
-
-
-def _load_pdf(info: AuthorizedInfo, path: str, sanitized_source: str) -> pymupdf.Document:
-    """Load a PDF from the file manager. 404 when missing, 400 when it is not a PDF."""
-    file_content = info.cheshire_cat.file_manager.download_file(os.path.join(path, sanitized_source))
-    if file_content is None:
-        raise CustomNotFoundException("File not found")
-
-    if b"%PDF-" not in file_content[:1024]:
-        raise CustomValidationException("Not a PDF file")
-
-    try:
-        return pymupdf.open(stream=file_content, filetype="pdf")
-    except Exception as e:
-        raise CustomValidationException(f"Not a valid PDF file: {e}")
+def _source_scope(info: AuthorizedInfo) -> Tuple[str, str | None]:
+    """The agent and chat (None for the agent scope) owning the page artifacts of a source."""
+    agent_id = info.cheshire_cat.agent_key  # type: ignore[union-attr]
+    chat_id = info.stray_cat.id if info.stray_cat else None
+    return agent_id, chat_id
 
 
 @router.get("/files/{source_name:path}/pages")
@@ -146,38 +132,38 @@ async def get_pdf_page_count(
     source_name: str,
     info: AuthorizedInfo = check_permissions(AuthResource.MEMORY, AuthPermission.READ),
 ) -> Dict[str, int]:
-    """Return the page count of a PDF source."""
+    """Return the stored page count of a source from its ``.rabbithole`` page sidecar.
+
+    404 when the source has no page artifacts (e.g. a legacy source ingested before page artifacts existed) or when
+    its sidecar is corrupt; the source PDF is never opened or parsed at request time."""
     path, _, _ = get_from_info(info)
+    agent_id, chat_id = _source_scope(info)
     sanitized_source = sanitize_source_name(source_name, path=path)
 
-    doc = _load_pdf(info, path, sanitized_source)
-    try:
-        return {"count": doc.page_count}
-    finally:
-        doc.close()
+    count = chunks.read_page_count(info.cheshire_cat.file_manager, agent_id, chat_id, sanitized_source)
+    if count is None:
+        raise CustomNotFoundException(f"No stored pages for {sanitized_source}")
+    return {"count": count}
 
 
 @router.get("/files/{source_name:path}/pages/{page}")
-async def render_pdf_page(
+async def get_pdf_page(
     source_name: str,
     page: int,
-    dpi: int = PDF_PAGE_DEFAULT_DPI,
     info: AuthorizedInfo = check_permissions(AuthResource.MEMORY, AuthPermission.READ),
 ) -> Response:
-    """Render a single PDF page (1-based) to a PNG image, so a chat reference can open one page."""
+    """Return the stored PDF of a single page (1-based) of a source, for a chat reference to open one page.
+
+    404 when the stored page is missing or the page number is out of range; the source PDF is never opened, parsed
+    or rendered at request time."""
     path, _, _ = get_from_info(info)
+    agent_id, chat_id = _source_scope(info)
     sanitized_source = sanitize_source_name(source_name, path=path)
 
-    doc = _load_pdf(info, path, sanitized_source)
-    try:
-        if page < 1 or page > doc.page_count:
-            raise CustomNotFoundException(f"Page {page} out of range (1-{doc.page_count})")
-
-        dpi = max(PDF_PAGE_MIN_DPI, min(dpi, PDF_PAGE_MAX_DPI))
-        pixmap = doc[page - 1].get_pixmap(dpi=dpi)
-        return Response(content=pixmap.tobytes("png"), media_type="image/png")
-    finally:
-        doc.close()
+    data = chunks.read_page(info.cheshire_cat.file_manager, agent_id, chat_id, sanitized_source, page)
+    if data is None:
+        raise CustomNotFoundException(f"Page {page} not found for {sanitized_source}")
+    return Response(content=data, media_type="application/pdf")
 
 
 @router.get("/files/{source_name:path}")
