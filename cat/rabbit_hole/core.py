@@ -270,6 +270,25 @@ def _is_text_document(doc: Document) -> bool:
     return isinstance(content, str) and bool(content.strip())
 
 
+def _sniff_content_type(content_type: str | None, file_bytes: bytes) -> str | None:
+    """Return a type sniffed from the bytes only when the current one is missing or generic ``text/plain``.
+
+    A specific content type is kept as-is (never downgraded); when the bytes only look like text, an existing
+    ``text/plain`` is kept with its parameters and a missing type becomes ``text/plain``. Unknown binary bytes
+    leave the content type unchanged."""
+    normalized = normalize_content_type(content_type)
+    if normalized not in ("", "text/plain"):
+        return content_type
+    sniffed = guess_file_type(BytesIO(file_bytes))[0]
+    if not sniffed:
+        return content_type
+    if normalized == "text/plain" and normalize_content_type(sniffed) == "text/plain":
+        return content_type
+    if normalize_content_type(sniffed) != normalized:
+        log.debug(f"Sniffed content type {sniffed!r} from bytes (was {content_type!r})")
+    return sniffed
+
+
 #: The leading bytes expected for the file extensions the doctor can verify.
 _MAGIC_SIGNATURES: Dict[str, bytes] = {
     ".pdf": b"%PDF",
@@ -1393,6 +1412,12 @@ class RabbitHole:
         file_hash = hashlib.sha256(file_bytes).hexdigest()
         row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
         content_type = row.get("content_type") or mimetypes.guess_type(source.name)[0]
+        sniffed_content_type = _sniff_content_type(content_type, file_bytes)
+        if sniffed_content_type != content_type:
+            await crud_ingestions.update_status(
+                source.agent_id, source.chat_id, source.name, content_type=sniffed_content_type,
+            )
+            content_type = sniffed_content_type
         page_artifacts = requires_page_artifacts(content_type)
         transaction = chunks.ArtifactTransaction(
             file_manager, source.agent_id, source.chat_id, source.name, page_artifacts=page_artifacts,
@@ -2054,6 +2079,7 @@ class RabbitHole:
                 extracted by multimodal parsers (empty for text-only embedders).
         """
         fh = await self.cat.file_handlers()
+        content_type = _sniff_content_type(content_type, file_bytes)
         log.debug(f"Attempting to parse source: {source}. Detected MIME type: {content_type}. Available handlers: {list(fh.keys())}")
         await self._send_notification_message("I'm parsing the content. Big content could require some minutes...")
 

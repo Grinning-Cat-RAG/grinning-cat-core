@@ -965,3 +965,88 @@ def test_requires_page_artifacts_predicate_is_shared_and_extensible():
     assert predicate(None) is False
     assert "application/pdf" in phases_module.PAGE_REQUIRED_MIMETYPES
     assert "text/plain" in phases_module.PAGE_REQUIRED_MIMETYPES
+
+
+# --- content type sniffing for missing/generic sources ------------------------------------------------------------
+
+
+async def test_parse_to_docs_sniffs_extensionless_pdf_with_missing_content_type(tmp_path):
+    files = _files(tmp_path)
+    provider = FakePdfProvider(
+        pages=[[Document(page_content=LONG_TEXT, metadata={"page_number": 1})]],
+    )
+    cat = FakeCat(files, handlers={"application/pdf": provider})
+    rabbit_hole = _rabbit_hole(cat)
+    pdf_bytes = _pdf_bytes(tmp_path, pages=1)
+
+    docs, images = await rabbit_hole._parse_to_docs("Aldrup_et_al., 2024", pdf_bytes, None)
+
+    assert len(provider.parse_calls) == 1
+    assert docs and docs[0].page_content == LONG_TEXT
+    assert images == []
+
+
+async def test_parse_to_docs_sniffs_pdf_bytes_when_content_type_is_text_plain(tmp_path):
+    files = _files(tmp_path)
+    provider = FakePdfProvider(
+        pages=[[Document(page_content=LONG_TEXT, metadata={"page_number": 1})]],
+    )
+    cat = FakeCat(files, handlers={"application/pdf": provider})
+    rabbit_hole = _rabbit_hole(cat)
+    pdf_bytes = _pdf_bytes(tmp_path, pages=1)
+
+    docs, images = await rabbit_hole._parse_to_docs("Almeqdad_et_al., 2023", pdf_bytes, "text/plain")
+
+    assert len(provider.parse_calls) == 1
+    assert docs and docs[0].page_content == LONG_TEXT
+    assert images == []
+
+
+async def test_parse_to_docs_keeps_text_plain_for_real_text(tmp_path):
+    files = _files(tmp_path)
+    parser = FakeParser([Document(page_content=LONG_TEXT)])
+    cat = FakeCat(files, handlers={"text/plain": parser})
+    rabbit_hole = _rabbit_hole(cat)
+
+    for source_name, content_type in (("note.txt", "text/plain"), ("notes", None)):
+        docs, _ = await rabbit_hole._parse_to_docs(
+            source_name, b"just some plain utf-8 text\n", content_type,
+        )
+        assert docs and docs[0].page_content == LONG_TEXT
+
+
+def test_sniff_content_type_preserves_specific_types_and_handles_malformed_bytes(tmp_path):
+    from cat.rabbit_hole.core import _sniff_content_type
+
+    pdf_bytes = _pdf_bytes(tmp_path, pages=1)
+    assert _sniff_content_type(None, b"\x00\x01\x02\xff\xfe") is None
+    assert _sniff_content_type(None, b"plain utf-8 text") == "text/plain"
+    assert _sniff_content_type("text/plain", b"plain utf-8 text") == "text/plain"
+    assert _sniff_content_type("text/plain; charset=utf-8", b"plain text") == "text/plain; charset=utf-8"
+    assert _sniff_content_type("text/markdown", pdf_bytes) == "text/markdown"
+    assert _sniff_content_type(None, pdf_bytes) == "application/pdf"
+    assert _sniff_content_type("", pdf_bytes) == "application/pdf"
+    assert _sniff_content_type("text/plain", pdf_bytes) == "application/pdf"
+
+
+async def test_parsing_chunking_persists_sniffed_pdf_content_type(tmp_path, monkeypatch):
+    files = _files(tmp_path)
+    pdf_bytes = _pdf_bytes(tmp_path, pages=1)
+    cat = FakeCat(files, handlers={"application/pdf": PyMuPDFParser()})
+    rabbit_hole = _rabbit_hole(cat)
+    source = IngestionSource("agent", None, "Aldrup_et_al., 2024")
+    rabbit_hole._pending = (source.name, pdf_bytes)
+    _patch_status(monkeypatch, None)
+    updates = []
+
+    async def update_status(agent_id, chat_id, source_name, **fields):
+        updates.append((agent_id, chat_id, source_name, fields))
+        return True
+
+    monkeypatch.setattr(crud_ingestions, "update_status", update_status)
+
+    result = await rabbit_hole._parsing_chunking(source)
+
+    assert result.status == "done"
+    assert updates == [("agent", None, source.name, {"content_type": "application/pdf"})]
+    assert chunks.read_page_count(files, "agent", None, source.name) == 1
