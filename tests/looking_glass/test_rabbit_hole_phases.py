@@ -1150,3 +1150,176 @@ async def test_a_fresh_source_without_stored_points_is_processed_again(cheshire_
 
     assert row["status"] == "completed"
     assert await points_of(cheshire_cat, "story.txt")
+
+
+# --- freshness: dependency timestamps and store-grounded reruns -----------------------------------------------
+
+def stamp(tag, finished_at, state="complete"):
+    entry = {"state": state, "tag": tag}
+    if finished_at is not None:
+        entry["finished_at"] = finished_at
+    return entry
+
+
+def test_a_dependent_phase_is_stale_when_a_dependency_finished_later():
+    embedding = Phase("embedding", ("parsing_chunking",))()
+    tags = {"parsing_chunking": "p", "embedding": "e"}
+    diary = {"parsing_chunking": stamp("p", 200.5), "embedding": stamp("e", 100.25)}
+
+    assert engine._decide(embedding, tags, diary, set()) == "run"
+
+
+@pytest.mark.parametrize("dependency_finished_at", [100.25, 50.0])
+def test_a_dependent_phase_is_fresh_when_a_dependency_finished_at_or_before(dependency_finished_at):
+    embedding = Phase("embedding", ("parsing_chunking",))()
+    tags = {"parsing_chunking": "p", "embedding": "e"}
+    diary = {"parsing_chunking": stamp("p", dependency_finished_at), "embedding": stamp("e", 100.25)}
+
+    assert engine._decide(embedding, tags, diary, set()) is None
+
+
+def test_a_dependent_phase_without_timestamp_is_stale_against_a_timestamped_dependency():
+    embedding = Phase("embedding", ("parsing_chunking",))()
+    tags = {"parsing_chunking": "p", "embedding": "e"}
+    diary = {"parsing_chunking": stamp("p", 200.5), "embedding": stamp("e", None)}
+
+    assert engine._decide(embedding, tags, diary, set()) == "run"
+
+
+def test_missing_timestamps_keep_the_tag_and_ran_behavior():
+    embedding = Phase("embedding", ("parsing_chunking",))()
+    tags = {"parsing_chunking": "p", "embedding": "e"}
+    diary = {"parsing_chunking": stamp("p", None), "embedding": stamp("e", None)}
+
+    assert engine._decide(embedding, tags, diary, set()) is None
+    assert engine._decide(embedding, tags, diary, {"parsing_chunking"}) == "run"
+    assert engine._decide(embedding, tags, {**diary, "embedding": stamp("other", None)}, set()) == "run"
+
+
+def test_a_malformed_dependency_timestamp_is_treated_as_missing():
+    embedding = Phase("embedding", ("parsing_chunking",))()
+    tags = {"parsing_chunking": "p", "embedding": "e"}
+    diary = {
+        "parsing_chunking": {"state": "complete", "tag": "p", "finished_at": "not-a-timestamp"},
+        "embedding": stamp("e", 100.25),
+    }
+
+    assert engine._decide(embedding, tags, diary, set()) is None
+
+
+async def test_zero_stored_points_forces_producing_phases_even_with_work(monkeypatch):
+    parsing, embedding, graph = (
+        Phase("parsing_chunking", ())(), Phase("embedding", ("parsing_chunking",))(), Phase("graph")()
+    )
+    ordered = [parsing, embedding, graph]
+    tags = {"parsing_chunking": "p", "embedding": "e", "graph": "g"}
+    diary = {"parsing_chunking": stamp("p", 2.0), "embedding": stamp("e", 3.0)}
+
+    async def zero(cat, source):
+        return 0
+
+    monkeypatch.setattr(engine, "_stored_points", zero)
+    source = IngestionSource("agent", None, "story.txt")
+
+    forced = await engine.store_grounded_freshness(ordered, tags, diary, None, source)
+
+    assert forced is True
+    assert "parsing_chunking" not in diary and "embedding" not in diary
+
+
+@pytest.mark.parametrize("stored", [3, None])
+async def test_grounded_freshness_does_not_force_when_points_exist_or_store_fails(monkeypatch, stored):
+    parsing, embedding, graph = (
+        Phase("parsing_chunking", ())(), Phase("embedding", ("parsing_chunking",))(), Phase("graph")()
+    )
+    ordered = [parsing, embedding, graph]
+    tags = {"parsing_chunking": "p", "embedding": "e", "graph": "g"}
+    diary = {"parsing_chunking": stamp("p", 2.0), "embedding": stamp("e", 3.0)}
+
+    async def points(cat, source):
+        return stored
+
+    monkeypatch.setattr(engine, "_stored_points", points)
+    source = IngestionSource("agent", None, "story.txt")
+
+    forced = await engine.store_grounded_freshness(ordered, tags, diary, None, source)
+
+    assert forced is False
+    assert diary == {"parsing_chunking": stamp("p", 2.0), "embedding": stamp("e", 3.0)}
+
+
+def count_producing_phases(monkeypatch):
+    from cat.rabbit_hole.phases import EmbeddingPhase, ParsingChunkingPhase
+
+    counts = {"parsing_chunking": 0, "embedding": 0}
+    for phase_id, phase_class in (("parsing_chunking", ParsingChunkingPhase), ("embedding", EmbeddingPhase)):
+        original = phase_class.process
+
+        async def process(self, source, cat, _original=original, _phase_id=phase_id):
+            counts[_phase_id] += 1
+            return await _original(self, source, cat)
+
+        monkeypatch.setattr(phase_class, "process", process)
+    return counts
+
+
+async def test_zero_points_with_work_forces_parsing_and_embedding(cheshire_cat, local_files, monkeypatch):
+    plug(cheshire_cat, monkeypatch, Phase("graph"))
+    row = await ingest(cheshire_cat)
+    assert row["status"] == "completed" and await points_of(cheshire_cat, "story.txt")
+
+    counts = count_producing_phases(monkeypatch)
+    await cheshire_cat.vector_memory_handler.delete_tenant_points(
+        str(VectorMemoryType.DECLARATIVE), {"source": "story.txt"},
+    )
+    assert await points_of(cheshire_cat, "story.txt") == []
+    await crud_ingestions.reset_phase_entries(cheshire_cat.agent_key, None, "story.txt", ["graph"])
+
+    row = await cheshire_cat.rabbit_hole.rerun_source(cheshire_cat, "story.txt")
+
+    assert row["status"] == "completed"
+    assert counts == {"parsing_chunking": 1, "embedding": 1}
+    assert await points_of(cheshire_cat, "story.txt")
+
+
+async def test_zero_points_on_an_error_row_with_work_forces_embedding(cheshire_cat, local_files, monkeypatch):
+    graph = Phase("graph", outcomes=("error",))
+    plug(cheshire_cat, monkeypatch, graph)
+    row = await ingest(cheshire_cat)
+    assert row["status"] == "error"
+    assert row["completed_phases"]["embedding"]["state"] == "complete"
+    assert await points_of(cheshire_cat, "story.txt")
+
+    counts = count_producing_phases(monkeypatch)
+    await cheshire_cat.vector_memory_handler.delete_tenant_points(
+        str(VectorMemoryType.DECLARATIVE), {"source": "story.txt"},
+    )
+    assert await points_of(cheshire_cat, "story.txt") == []
+    await crud_ingestions.reset_phase_entries(cheshire_cat.agent_key, None, "story.txt", ["graph"])
+
+    row = await cheshire_cat.rabbit_hole.rerun_source(cheshire_cat, "story.txt")
+
+    assert row["status"] == "error"
+    assert counts == {"parsing_chunking": 1, "embedding": 1}
+    assert await points_of(cheshire_cat, "story.txt")
+
+
+async def test_reindex_from_a_later_phase_forces_producing_phases_when_points_are_missing(
+    cheshire_cat, local_files, monkeypatch,
+):
+    plug(cheshire_cat, monkeypatch, Phase("graph"))
+    row = await ingest(cheshire_cat)
+    assert row["status"] == "completed" and await points_of(cheshire_cat, "story.txt")
+
+    counts = count_producing_phases(monkeypatch)
+    await cheshire_cat.vector_memory_handler.delete_tenant_points(
+        str(VectorMemoryType.DECLARATIVE), {"source": "story.txt"},
+    )
+    assert await points_of(cheshire_cat, "story.txt") == []
+
+    row = await cheshire_cat.rabbit_hole.reingest_source(cheshire_cat, "story.txt", from_phase="graph")
+
+    assert row["status"] == "completed"
+    assert row["completed_phases"]["embedding"]["state"] == "complete"
+    assert counts == {"parsing_chunking": 1, "embedding": 1}
+    assert await points_of(cheshire_cat, "story.txt")

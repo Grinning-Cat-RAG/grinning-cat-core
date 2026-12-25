@@ -468,19 +468,17 @@ async def _stored_points(cat, source: IngestionSource) -> int | None:
 async def store_grounded_freshness(ordered, tags, diary, cat, source: IngestionSource) -> bool:
     """Ground the freshness of a source in the store: a fresh diary over zero stored points is stale.
 
-    When every phase is up to date (no work) and the two producing phases completed, but the source has no stored
-    point, their entries are dropped so ``parsing_chunking`` and ``embedding`` run again. Returns whether it forced
-    them.
+    When the embedding phase completed but the source has no stored point, the entries of ``parsing_chunking`` and
+    ``embedding`` are dropped so they (and their dependents) run again, even when other phases still have work (a
+    failed graph phase, or a reindex started from a later phase). Returns whether it forced them.
     """
-    if any(_decide(phase, tags, diary, set()) is not None for phase in ordered):
-        return False
     producing = (PHASE_PARSING_CHUNKING, PHASE_EMBEDDING)
-    if any((diary.get(phase_id) or {}).get("state") != STATE_COMPLETE for phase_id in producing):
+    if (diary.get(PHASE_EMBEDDING) or {}).get("state") != STATE_COMPLETE:
         return False
     stored = await _stored_points(cat, source)
     if stored == 0:
         log.warning(
-            f"Agent id: {source.agent_id}. The source {source.name} is up to date but has no stored points: "
+            f"Agent id: {source.agent_id}. The source {source.name} has no stored points despite its diary: "
             f"processing it again"
         )
         for phase_id in producing:
@@ -533,12 +531,12 @@ async def run_phases(rabbit_hole, cat, source: IngestionSource, *, reindexing: b
     diary: Dict[str, Dict] = dict(row.get("completed_phases") or {})
     ran: set = set()
     terminal = row["status"] in (IngestionStatus.COMPLETED.value, IngestionStatus.ERROR.value)
+    # the diary may be fresh while the store lost the source (e.g. its collection was recreated): the producing
+    # phases are forced again, even when other phases have work (a failed graph phase, a reindex from a later phase),
+    # so a source never looks up to date without its points
+    await store_grounded_freshness(ordered, tags, diary, cat, source)
     if terminal and not _has_work(ordered, tags, diary):
-        # the diary may be fresh while the store lost the source (e.g. its collection was recreated): the producing
-        # phases are forced again, so a source never looks up to date without its points
-        await store_grounded_freshness(ordered, tags, diary, cat, source)
-        if not _has_work(ordered, tags, diary):
-            return row  # nothing changed: nothing is written (the periodic checks run on every finished source)
+        return row  # nothing changed: nothing is written (the periodic checks run on every finished source)
     try:
         busy = await _run_ordered(ordered, tags, diary, ran, source, cat, write, record, reindexing=reindexing)
         if not busy:
@@ -563,6 +561,28 @@ async def run_phases(rabbit_hole, cat, source: IngestionSource, *, reindexing: b
     return await crud_ingestions.get_status(agent, chat, name)
 
 
+def _finished_at(entry: Dict | None) -> float | None:
+    """The recorded end time of a diary entry, or None when it is missing or malformed."""
+    if not isinstance(entry, dict):
+        return None
+    try:
+        return float(entry.get("finished_at"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _dependency_finished_later(phase: IngestionPhase, entry: Dict, diary: Dict[str, Dict]) -> bool:
+    """Whether any dependency finished after the phase (or has a timestamp while the phase has none)."""
+    finished_at = _finished_at(entry)
+    for dep in phase.depends_on:
+        dependency_finished_at = _finished_at(diary.get(dep))
+        if dependency_finished_at is None:
+            continue
+        if finished_at is None or dependency_finished_at > finished_at:
+            return True
+    return False
+
+
 def _decide(phase: IngestionPhase, tags: Dict[str, str], diary: Dict[str, Dict], ran: set) -> str | None:
     """What a phase needs: ``"error"``/``"skipped"`` (a dependency failed or was skipped, and its entry does not say so
     yet), ``"run"`` (stale), or None (nothing)."""
@@ -573,6 +593,8 @@ def _decide(phase: IngestionPhase, tags: Dict[str, str], diary: Dict[str, Dict],
         current = entry is not None and entry.get("state") == state and entry.get("tag") == tags[phase.id]
         return None if current else state
     if entry is None or entry.get("tag") != tags[phase.id] or any(dep in ran for dep in phase.depends_on):
+        return "run"
+    if _dependency_finished_later(phase, entry, diary):
         return "run"
     return None
 
