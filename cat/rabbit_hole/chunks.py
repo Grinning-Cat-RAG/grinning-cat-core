@@ -96,6 +96,11 @@ def _image_entries(images: List[Dict]) -> List[Dict]:
     ]
 
 
+def image_entries(images: List[Dict]) -> List[Dict]:
+    """The image entries without their bytes/base64 payloads (metadata only, JSON-serializable values)."""
+    return _image_entries(images)
+
+
 def _chunks_payload(docs: List[Document], images: List[Dict]) -> str:
     return json.dumps(
         {"docs": [doc.model_dump(mode="json") for doc in docs], "images": _image_entries(images)},

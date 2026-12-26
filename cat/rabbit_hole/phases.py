@@ -37,6 +37,7 @@ from cat.db.cruds import settings as crud_settings
 from cat.db.database import DEFAULT_SYSTEM_KEY
 from cat.log import log
 from cat.rabbit_hole import chunks
+from cat.rabbit_hole.batching import point_batch_size
 from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis
 from cat.services.memory.models import PointStruct
 from cat.utils import SUFFIX_TO_CRYPT
@@ -141,6 +142,14 @@ def reuse_origin_metadata(donor: "ReuseDonor") -> Dict[str, Any]:
     if donor.created_at is not None:
         metadata[REUSE_ORIGIN_AT_METADATA] = donor.created_at
     return metadata
+
+
+def point_id_key(point_id) -> str:
+    """Canonical key of a point id for comparisons: Qdrant normalizes UUIDs to their hyphenated form."""
+    try:
+        return str(uuid.UUID(str(point_id)))
+    except (ValueError, AttributeError, TypeError):
+        return str(point_id)
 
 
 @dataclass(frozen=True)
@@ -441,19 +450,15 @@ class ParsingChunkingPhase(IngestionPhase):
         identity = await self._identity(source)
         if identity is None:
             return None
-        content_type, file_hash, file_bytes = identity
+        content_type, file_hash, _ = identity
+        del identity, _
         file_manager = cat.file_manager
         page_required = requires_page_artifacts(content_type)
         await self._require_donor_pages(donor, content_type, file_manager)
         try:
-            if page_required:
-                docs, image_entries = await asyncio.to_thread(
-                    chunks.read_chunks_payload, file_manager, donor.agent_id, donor.chat_id, donor.name,
-                )
-            else:
-                docs, image_entries = await asyncio.to_thread(
-                    chunks.read_chunks, file_manager, donor.agent_id, donor.chat_id, donor.name,
-                )
+            docs, image_entries = await asyncio.to_thread(
+                chunks.read_chunks_payload, file_manager, donor.agent_id, donor.chat_id, donor.name,
+            )
         except Exception as e:  # noqa: BLE001 - a missing or corrupt donor is stale, never a failure of the phase
             raise ReuseStale(f"unreadable parse donor {donor.name}: {e}") from e
         # the donor's artifacts may have been overwritten by a later ingestion of its source (another hash): never copy
@@ -481,18 +486,21 @@ class ParsingChunkingPhase(IngestionPhase):
                         chunks.copy_pages_into_transaction,
                         file_manager, donor.agent_id, donor.chat_id, donor.name, transaction,
                     )
-                    await asyncio.to_thread(
-                        chunks.copy_images_into_transaction,
-                        file_manager, donor.agent_id, donor.chat_id, donor.name, image_entries, transaction,
-                    )
                 except FileNotFoundError as e:
                     raise ReuseStale(f"the parse donor {donor.name} is missing artifacts: {e}") from e
+            try:
+                await asyncio.to_thread(
+                    chunks.copy_images_into_transaction,
+                    file_manager, donor.agent_id, donor.chat_id, donor.name, image_entries, transaction,
+                )
+            except FileNotFoundError as e:
+                raise ReuseStale(f"the parse donor {donor.name} is missing artifacts: {e}") from e
             await asyncio.to_thread(transaction.write_chunks, docs, image_entries)
             await asyncio.to_thread(transaction.commit)
         except Exception:
             transaction.abort()
             raise
-        self.rabbit_hole._pending_chunks = (source.name, docs, image_entries, file_bytes)
+        self.rabbit_hole._pending_chunks = (source.name, docs, image_entries, None)
         log.info(f"Agent id: {source.agent_id}. Reused the parsing of {donor.name} for {source.name}.")
         return PhaseResult(status="done", processed=len(docs))
 
@@ -580,11 +588,32 @@ class EmbeddingPhase(IngestionPhase):
         # keep the donor cat alive for the whole copy: its finalizer shuts down the handler (closing the driver)
         _donor_cat, donor_handler = donor_ref
         donor_source = IngestionSource(donor.agent_id, donor.chat_id, donor.name)
+        donor_collection = self.rabbit_hole._collection(donor.chat_id)
+        donor_filter = self.rabbit_hole._source_filter(donor_source)
+        page_size = point_batch_size()
+
+        # pass 1: validate the donor without loading vectors (non-empty and every point carries the source hash)
+        hashes = set()
+        has_images = False
+        donor_count = 0
+        offset = None
         try:
-            points, _ = await donor_handler.get_all_tenant_points(
-                self.rabbit_hole._collection(donor.chat_id),
-                metadata=self.rabbit_hole._source_filter(donor_source), with_vectors=True,
-            )
+            while True:
+                page, next_offset = await donor_handler.get_all_tenant_points(
+                    donor_collection, metadata=donor_filter, with_vectors=False,
+                    limit=page_size, offset=offset,
+                )
+                for point in page or []:
+                    donor_count += 1
+                    metadata = (point.payload or {}).get("metadata") or {}
+                    point_hash = metadata.get("hash")
+                    if point_hash is not None:
+                        hashes.add(point_hash)
+                    if metadata.get("image"):
+                        has_images = True
+                if next_offset is None:
+                    break
+                offset = next_offset
         except Exception as e:  # noqa: BLE001 - a read failure is a miss, never a failure of the phase
             log.warning(
                 f"Agent id: {source.agent_id}. Cannot read the embedding donor {donor.name} for {source.name}: {e}"
@@ -592,28 +621,51 @@ class EmbeddingPhase(IngestionPhase):
             return None
         # the donor's points may have been replaced by a later ingestion of its source (another hash): never copy
         # vectors whose content is not these bytes
-        hashes = {
-            ((point.payload or {}).get("metadata") or {}).get("hash") for point in points
-        }
-        hashes.discard(None)
-        if not points or hashes != {file_hash}:
+        if not donor_count or hashes != {file_hash}:
             raise ReuseStale(f"the embedding donor {donor.name} no longer holds these bytes")
-        has_images = any(((point.payload or {}).get("metadata") or {}).get("image") for point in points)
         images = await self._source_images(source, cat) if has_images else []
-        new_points = [await self._copy_point(point, donor, source, images, cat) for point in points]
-        # replace the points of the source: the new ones first, then the old ones go (no moment without the source)
+
+        # pass 2: copy the donor points page by page, writing each page before reading the next
         collection = self.rabbit_hole._collection(source.chat_id)
-        old, _ = await handler.get_all_tenant_points(
-            collection, metadata=self.rabbit_hole._source_filter(source), with_vectors=False,
-        )
-        await handler.add_points_to_tenant(collection_name=collection, points=new_points)
-        new_ids = {point.id for point in new_points}
-        old_ids = [point.id for point in old or [] if point.id not in new_ids]
-        if old_ids:
-            await handler.delete_tenant_points_by_ids(collection, old_ids)
-        await self.rabbit_hole._stored_points_hook(source.name, new_points)
+        new_ids: set = set()
+        hook_points: List[PointStruct] = []
+        processed = 0
+        offset = None
+        while True:
+            page, next_offset = await donor_handler.get_all_tenant_points(
+                donor_collection, metadata=donor_filter, with_vectors=True,
+                limit=page_size, offset=offset,
+            )
+            new_points = [await self._copy_point(point, donor, source, images, cat) for point in page or []]
+            if new_points:
+                await handler.add_points_to_tenant(collection_name=collection, points=new_points)
+                processed += len(new_points)
+                for point in new_points:
+                    new_ids.add(point_id_key(point.id))
+                    hook_points.append(PointStruct(id=point.id, payload=point.payload, vector=[]))
+            if next_offset is None:
+                break
+            offset = next_offset
+
+        # Page the source's old points and collect the stale ids BEFORE deleting: the GraphRAG handler's offset is a
+        # numeric skip, so deleting while paging would shift the rows and skip points.
+        stale_ids: List = []
+        offset = None
+        while True:
+            old, next_offset = await handler.get_all_tenant_points(
+                collection, metadata=self.rabbit_hole._source_filter(source), with_vectors=False,
+                limit=page_size, offset=offset,
+            )
+            stale_ids.extend(p.id for p in old or [] if point_id_key(p.id) not in new_ids)
+            if next_offset is None:
+                break
+            offset = next_offset
+        for start in range(0, len(stale_ids), page_size):
+            await handler.delete_tenant_points_by_ids(collection, stale_ids[start:start + page_size])
+
+        await self.rabbit_hole._stored_points_hook(source.name, hook_points)
         log.info(f"Agent id: {source.agent_id}. Reused the embeddings of {donor.name} for {source.name}.")
-        return PhaseResult(status="done", processed=len(new_points))
+        return PhaseResult(status="done", processed=processed)
 
     async def _source_hash(self, source: IngestionSource) -> str | None:
         """The content hash of the source's stored chunks (the inputs the vectors must match), or None without them."""
@@ -631,7 +683,7 @@ class EmbeddingPhase(IngestionPhase):
         return next((doc.metadata.get("hash") for doc in docs if doc.metadata.get("hash")), None)
 
     async def _source_images(self, source: IngestionSource, cat) -> List[Dict]:
-        """The extracted images of the source: from the pending chunks of this run, else from the stored chunks."""
+        """The extracted image reference entries of the source: from the pending chunks of this run, else stored."""
         pending = getattr(self.rabbit_hole, "_pending_chunks", None)
         if pending and pending[0] == source.name:
             return list(pending[2] or [])

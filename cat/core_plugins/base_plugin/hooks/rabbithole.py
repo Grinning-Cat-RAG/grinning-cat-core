@@ -221,8 +221,11 @@ def rabbithole_stores_image_points(
     """Hook to build the image points stored alongside a source's text chunks.
 
     Fired by the RabbitHole when the source produced images (from the parse-time collection): in the ``embedding``
-    phase, with the images and the bytes of the source read back from the files kept for it (also at every
-    re-embedding), and in ``store_documents``.
+    phase (also at every re-embedding) and in ``store_documents``.
+    ``images`` entries may carry ``image_bytes``/``image_base64`` or be reference entries (metadata only) for every
+    source: the plugin reads each image one at a time from ``.rabbithole`` (``chunks.read_image_bytes``) when the
+    bytes are absent. In the ``embedding`` phase ``source_bytes`` is the bytes of the source only when the source
+    itself is an image (``image/*``), else ``None``.
     First arg ``image_points`` is the chain carrier: with no plugin the no-op
     returns it unchanged (upstream parity: no image points).
     """

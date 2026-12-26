@@ -1,10 +1,10 @@
 """Characterization of the image lifecycle streaming must preserve (todo 5).
 
 These tests pin the behavior that existed before the reference-based image
-streaming change: non-PDF image entries keep their bytes in memory and in the
-stored chunks payload shape, `.rabbithole` keeps the images (and pages, when
-present), and deleting a source removes those artifacts and fires the image
-delete hook. They must pass on unchanged code and after the change.
+streaming change: the stored chunks payload shape and `.rabbithole` keep the
+images (and pages, when present), `_pending_chunks` carries reference entries
+without bytes, and deleting a source removes those artifacts and fires the
+image delete hook. They must pass on unchanged code and after the change.
 """
 import json
 import os
@@ -80,7 +80,7 @@ def test_characterization_non_pdf_chunks_images_and_delete_all(tmp_path):
     assert os.listdir(rabbit_hole_dir) == []
 
 
-async def test_characterization_non_pdf_parsing_keeps_image_bytes_in_pending(tmp_path, monkeypatch):
+async def test_characterization_non_pdf_parsing_keeps_reference_entries_in_pending(tmp_path, monkeypatch):
     files = _Files(tmp_path)
     plugin_manager = _PassThroughPluginManager()
     cat = SimpleNamespace(agent_key="agent", file_manager=files, plugin_manager=plugin_manager)
@@ -109,7 +109,9 @@ async def test_characterization_non_pdf_parsing_keeps_image_bytes_in_pending(tmp
     assert result.status == "done"
     pending = rabbit_hole._pending_chunks
     assert pending is not None and pending[0] == "doc.md"
-    assert pending[2] == [{"image_bytes": b"img", "image_mime_type": "image/png"}]
+    assert pending[2] == [{"image_mime_type": "image/png"}]
+    assert all("image_bytes" not in entry and "image_base64" not in entry for entry in pending[2])
+    assert pending[3] is None
     assert chunks.read_page_count(files, "agent", None, "doc.md") is None
     assert chunks.list_page_artifacts(files, "agent", None, "doc.md") == []
     assert files.read_file(f".rabbithole/{chunks.source_id('doc.md')}.img0", "agent") == b"img"

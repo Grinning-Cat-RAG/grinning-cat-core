@@ -53,6 +53,7 @@ from cat.rabbit_hole.phases import (
     is_presentation_mimetype,
     keeps_original_parser,
     normalize_content_type,
+    point_id_key,
     requires_page_artifacts,
     run_diagnosis_hook,
 )
@@ -146,14 +147,6 @@ async def run_in_ingestion_executor(func, *args, **kwargs):
     return await asyncio.get_running_loop().run_in_executor(
         _get_ingestion_pool(), functools.partial(func, *args, **kwargs)
     )
-
-
-def _point_id_key(point_id) -> str:
-    """Canonical key of a point id for comparisons: Qdrant normalizes UUIDs to their hyphenated form."""
-    try:
-        return str(uuid.UUID(str(point_id)))
-    except (ValueError, AttributeError, TypeError):
-        return str(point_id)
 
 
 def _strip_image_payload(docs) -> None:
@@ -1447,13 +1440,15 @@ class RabbitHole:
                 docs, source.name, file_hash, row.get("metadata") or {}, source.chat_id,
             )
             await asyncio.to_thread(transaction.write_chunks, docs, images)
+            image_entries = chunks.image_entries(images)
+            images = None
             await asyncio.to_thread(transaction.commit)
         except Exception:
             transaction.abort()
             raise
-        # The embedding of this run reads the chunks and image references from memory: non-PDF images carry their bytes,
-        # streaming PDFs carry image entries without bytes that the plugin reads one at a time from .rabbithole.
-        self._pending_chunks = (source.name, docs, images, file_bytes)
+        # The embedding of this run reads the chunks and image reference entries from memory: the image bytes are read
+        # one at a time from .rabbithole by the multimodal plugin, and the source bytes are not kept.
+        self._pending_chunks = (source.name, docs, image_entries, None)
         return PhaseResult(status="done", processed=len(docs))
 
     async def delete_parsing_chunking(self, source: IngestionSource, cat) -> None:
@@ -1978,7 +1973,7 @@ class RabbitHole:
         file_manager = self.cat.file_manager
         pending = getattr(self, "_pending_chunks", None)
         if pending and pending[0] == source.name:
-            _, docs, images, source_bytes = pending
+            _, docs, images, _ = pending
         else:
             try:
                 docs, images = await asyncio.to_thread(
@@ -1986,13 +1981,15 @@ class RabbitHole:
                 )
             except FileNotFoundError as e:
                 return PhaseResult(status="error", reason=str(e))
-            source_bytes = None
-            if images:
-                source_bytes = await asyncio.to_thread(
-                    chunks.read_source_bytes, file_manager, source.agent_id, source.chat_id, source.name,
-                )
         row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
         file_hash = next((d.metadata.get("hash") for d in docs if d.metadata.get("hash")), None)
+        # The source bytes are only needed when the source itself is an image (the multimodal plugin embeds the whole
+        # image): read them lazily, never keep them in memory for the other sources.
+        source_bytes = None
+        if images and (mimetypes.guess_type(source.name)[0] or "").startswith("image/"):
+            source_bytes = await asyncio.to_thread(
+                chunks.read_source_bytes, file_manager, source.agent_id, source.chat_id, source.name,
+            )
 
         # replace the points of the source: the new ones are written batch by batch, then the old ones go (no moment
         # without the source). Only the ids and lightweight hook points are kept in memory, never the vectors.
@@ -2007,7 +2004,7 @@ class RabbitHole:
             await handler.add_points_to_tenant(collection_name=collection, points=batch)
             stored += len(batch)
             for point in batch:
-                new_ids.add(_point_id_key(point.id))
+                new_ids.add(point_id_key(point.id))
                 hook_points.append(PointStruct(id=point.id, payload=point.payload, vector=[]))
         if not stored:
             return PhaseResult(status="error", reason=f"Nothing to embed in the source '{source.name}'.")
@@ -2022,7 +2019,7 @@ class RabbitHole:
                 collection, metadata=self._source_filter(source), with_vectors=False,
                 limit=page_size, offset=offset,
             )
-            stale_ids.extend(p.id for p in old or [] if _point_id_key(p.id) not in new_ids)
+            stale_ids.extend(p.id for p in old or [] if point_id_key(p.id) not in new_ids)
             if next_offset is None:
                 break
             offset = next_offset
@@ -2283,9 +2280,9 @@ class RabbitHole:
         The chunks are finalized and split once on the full list, then embedded in batches of at most
         ``embed_batch_size()`` texts, each batch built 1:1 with the stored points in input order. After the text
         batches, the multimodal plugin builds the image points once (``rabbithole_stores_image_points``) and they are
-        yielded in slices of ``embed_batch_size()``. ``images`` holds reference-based entries: non-PDF entries may
-        carry ``image_bytes``; streaming PDF entries carry only metadata (no bytes/base64) and the multimodal plugin
-        reads each image from ``.rabbithole`` one at a time."""
+        yielded in slices of ``embed_batch_size()``. ``images`` entries may carry ``image_bytes`` (direct callers such
+        as ``store_documents``) or be reference entries (metadata only, no bytes/base64) for every source: the
+        multimodal plugin reads each image from ``.rabbithole`` one at a time when the bytes are absent."""
         plugin_manager = self.cat.plugin_manager
 
         # Finalize the document list so no chunk exceeds the active embedder's max_input_tokens, right before the

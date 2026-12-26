@@ -209,7 +209,7 @@ async def test_embedding_pending_reference_images_are_forwarded_without_bytes(tm
         files, "agent", None, "doc.pdf", docs,
         [{"image_bytes": b"IMG0", "image_mime_type": "image/png"}],
     )
-    rabbit_hole._pending_chunks = ("doc.pdf", docs, [{"image_mime_type": "image/png"}], b"%PDF")
+    rabbit_hole._pending_chunks = ("doc.pdf", docs, [{"image_mime_type": "image/png"}], None)
     _patch_status(monkeypatch)
 
     def fail_read_chunks(*args, **kwargs):
@@ -222,6 +222,8 @@ async def test_embedding_pending_reference_images_are_forwarded_without_bytes(tm
     assert result.status == "done"
     assert cat.plugin_manager.images_seen == [[{"image_mime_type": "image/png"}]]
     assert cat.plugin_manager.reads == [0]
+    image_hook = next(call for call in cat.plugin_manager.calls if call[0] == "rabbithole_stores_image_points")
+    assert image_hook[2][2] is None, "a non-image source passes no source bytes"
 
 
 async def test_store_documents_forwards_reference_entries_one_image_at_a_time(tmp_path):

@@ -1113,7 +1113,7 @@ async def test_the_embedding_of_blank_chunks_fails(cheshire_cat, local_files):
     assert result.status == "error" and "Nothing to embed" in result.reason
 
 
-async def test_the_embedding_reads_back_the_images_and_the_source_bytes(cheshire_cat, local_files, monkeypatch):
+async def test_the_embedding_reads_back_the_images_without_source_bytes(cheshire_cat, local_files, monkeypatch):
     from langchain_core.documents import Document
     seen = {}
     original = type(cheshire_cat.plugin_manager).execute_hook
@@ -1133,7 +1133,7 @@ async def test_the_embedding_reads_back_the_images_and_the_source_bytes(cheshire
     assert result.status == "done"
     assert seen["images"] == [{"image_mime_type": "image/png"}]
     assert "image_bytes" not in seen["images"][0] and "image_base64" not in seen["images"][0]
-    assert seen["source_bytes"] == b"the source"
+    assert seen["source_bytes"] is None, "a non-image source passes no source bytes"
 
 
 async def test_a_fresh_source_without_stored_points_is_processed_again(cheshire_cat, local_files):

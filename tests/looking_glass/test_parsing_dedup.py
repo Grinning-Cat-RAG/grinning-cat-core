@@ -127,7 +127,7 @@ async def _json_value(db, key):
 
 
 async def test_a_cache_hit_copies_the_donor_without_parsing(env):
-    # prime the cache: the donor is parsed, its index written (non-PDF: the copy keeps the images in memory)
+    # prime the cache: the donor is parsed, its index written (the copy keeps reference image entries, no bytes)
     key = await env.key_for("probe.txt")
     assert (await env.run("donor.txt")).status == "done"
     assert env.calls["parse"] == 1
@@ -151,7 +151,10 @@ async def test_a_cache_hit_copies_the_donor_without_parsing(env):
     assert all(d.metadata.get("_reuse_origin_key") for d in docs)
 
     pending = env.rabbit_hole._pending_chunks
-    assert pending is not None and pending[0] == "copy.txt" and pending[3] == BYTES
+    assert pending is not None and pending[0] == "copy.txt"
+    assert pending[2] == [{}]
+    assert all("image_bytes" not in entry and "image_base64" not in entry for entry in pending[2])
+    assert pending[3] is None
 
 
 async def test_a_cache_miss_parses_and_registers_the_donor(env):
@@ -471,7 +474,7 @@ async def test_embedding_copy_crosses_agents_when_the_reuse_key_matches():
         copy_name,
         [Document(page_content="chunk", metadata={"source": copy_name, "hash": FILE_HASH})],
         [],
-        b"",
+        None,
     )
     phase = EmbeddingPhase(rabbit_hole)
 
@@ -555,7 +558,7 @@ async def test_embedding_copy_keeps_the_donor_cat_alive_while_reading_its_points
         copy_name,
         [Document(page_content="chunk", metadata={"source": copy_name, "hash": FILE_HASH})],
         [],
-        b"",
+        None,
     )
     phase = EmbeddingPhase(rabbit_hole)
 
@@ -581,7 +584,7 @@ async def test_embedding_copy_returns_none_when_the_same_agent_handler_is_missin
         source_name,
         [Document(page_content="chunk", metadata={"source": source_name, "hash": FILE_HASH})],
         [],
-        b"",
+        None,
     )
     phase = EmbeddingPhase(rabbit_hole)
 

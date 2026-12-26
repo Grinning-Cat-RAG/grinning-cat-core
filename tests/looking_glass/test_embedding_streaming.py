@@ -166,8 +166,8 @@ def status(monkeypatch):
     monkeypatch.setattr(crud_ingestions, "get_status", get_status)
 
 
-def pending(rh, docs, images=None, source_bytes=b"source bytes", source="doc.txt"):
-    rh._pending_chunks = (source, docs, list(images or []), source_bytes)
+def pending(rh, docs, images=None, source="doc.txt"):
+    rh._pending_chunks = (source, docs, list(images or []), None)
 
 
 # --- baseline characterization (passes on the pre-streaming implementation) ---------------------------------------
@@ -376,7 +376,7 @@ async def test_image_hook_called_once_and_image_points_stored_in_bounded_slices(
     cat = FakeCat(handler=handler, plugin_manager=plugin_manager)
     rh = rabbit_hole(cat)
     images = [{"image_mime_type": "image/png"}, {"image_mime_type": "image/jpeg"}]
-    pending(rh, docs_for(3), images=images, source_bytes=b"the source")
+    pending(rh, docs_for(3), images=images)
 
     result = await rh._embedding(IngestionSource("agent", None, "doc.txt"))
 
@@ -387,7 +387,7 @@ async def test_image_hook_called_once_and_image_points_stored_in_bounded_slices(
     assert seed == []
     assert hook_images == images
     assert hook_source == "doc.txt"
-    assert hook_source_bytes == b"the source"
+    assert hook_source_bytes is None
     assert hook_metadata == {}
     assert hook_hash == "filehash"
     assert hook_chat_id is None
