@@ -2428,17 +2428,18 @@ class RabbitHole:
             "before_rabbithole_splits_documents", docs, caller=self._resolve_caller(False),
         )
 
-        # split docs
-        docs = await self.cat.chunker.split_documents(docs)
+        # split docs and join each short chunk with the previous one, instead of deleting them:
+        # both are CPU-bound, so run them off the event loop on the ingestion lane
+        def split_and_merge() -> List[Document]:
+            split_docs = asyncio.run(self.cat.chunker.split_documents(docs))
+            try:
+                return self._merge_short_chunks(split_docs, self.cat.chunker)
+            except Exception as e:
+                # Log error but don't fail the entire process
+                log.warning(f"Error merging short chunks: {e}. Proceeding with original chunks.")
+                return split_docs
 
-        # join each short chunk with previous one, instead of deleting them
-        try:
-            docs = self._merge_short_chunks(docs, self.cat.chunker)
-        except Exception as e:
-            # Log error but don't fail the entire process
-            log.warning(f"Error merging short chunks: {e}. Proceeding with original chunks.")
-
-        return docs
+        return await run_in_ingestion_executor(split_and_merge)
 
     def _merge_short_chunks(self, docs: List[Document], chunker: BaseChunker) -> List[Document]:
         """Safely merge short chunks with adjacent ones.

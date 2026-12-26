@@ -127,6 +127,7 @@ def read_chunks_payload(
     if raw is None:
         raise FileNotFoundError(f"No chunks stored for {source}")
     payload = json.loads(raw)
+    del raw
     return [Document(**doc) for doc in payload["docs"]], list(payload.get("images", []))
 
 
