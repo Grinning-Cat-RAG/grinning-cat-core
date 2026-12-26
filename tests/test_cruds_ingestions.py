@@ -615,14 +615,22 @@ class FakeVectorMemory:
         self.urls = set(urls)
         self.points = set(points)
         self.broken = broken
+        self.point_reads = []
 
     async def get_all_tenant_points_from_web(self, collection_name):
         return [SimpleNamespace(payload={"metadata": {"source": url}}) for url in self.urls], None
 
-    async def get_all_tenant_points(self, collection_name, metadata=None, with_vectors=True):
+    async def get_all_tenant_points(self, collection_name, metadata=None, with_vectors=True, limit=None, offset=None):
+        self.point_reads.append({
+            "collection": collection_name, "metadata": metadata, "with_vectors": with_vectors,
+            "limit": limit, "offset": offset,
+        })
         if self.broken:
             raise ConnectionError("vector database down")
-        return [SimpleNamespace()] if metadata["source"] in self.points else [], None
+        points = [SimpleNamespace()] if metadata["source"] in self.points else []
+        if limit is not None:
+            points = points[:limit]
+        return points, None
 
 
 class ListingFileManager:

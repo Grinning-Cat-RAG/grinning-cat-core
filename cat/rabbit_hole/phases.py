@@ -806,17 +806,24 @@ class EmbeddingPhase(IngestionPhase):
 
     async def copy_origin(self, source: IngestionSource, cat) -> Tuple[str | None, float | None]:
         handler = cat.vector_memory_handler
+        page_size = point_batch_size()
+        offset = None
         try:
-            points, _ = await handler.get_all_tenant_points(
-                self.rabbit_hole._collection(source.chat_id),
-                metadata=self.rabbit_hole._source_filter(source), with_vectors=False,
-            )
+            while True:
+                points, next_offset = await handler.get_all_tenant_points(
+                    self.rabbit_hole._collection(source.chat_id),
+                    metadata=self.rabbit_hole._source_filter(source), with_vectors=False,
+                    limit=page_size, offset=offset,
+                )
+                for point in points or []:
+                    metadata = (getattr(point, "payload", None) or {}).get("metadata") or {}
+                    if REUSE_ORIGIN_AT_METADATA in metadata:
+                        return metadata.get(REUSE_ORIGIN_KEY_METADATA), metadata.get(REUSE_ORIGIN_AT_METADATA)
+                if next_offset is None:
+                    break
+                offset = next_offset
         except Exception:  # noqa: BLE001 - no stored points means no known copy origin
             return None, None
-        for point in points or []:
-            metadata = (getattr(point, "payload", None) or {}).get("metadata") or {}
-            if REUSE_ORIGIN_AT_METADATA in metadata:
-                return metadata.get(REUSE_ORIGIN_KEY_METADATA), metadata.get(REUSE_ORIGIN_AT_METADATA)
         return None, None
 
     async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:

@@ -6,8 +6,16 @@ from types import SimpleNamespace
 import pytest
 
 from cat.db.cruds import ingestions as crud_ingestions
-from cat.rabbit_hole import RabbitHole, chunks, engine
+from cat.rabbit_hole import RabbitHole, engine
 from cat.rabbit_hole.phases import IngestionPhase, PhaseResult
+
+
+class _KeptFileManager:
+    """Minimal file manager: the source bytes are kept (existence check only)."""
+
+    def file_exists(self, filename, remote_root_dir=None):
+        return True
+
 
 ALL = [
     "parsing_chunking",
@@ -47,7 +55,7 @@ def phases(deleted):
 def reindex(monkeypatch):
     deleted, calls = [], {}
     collected = phases(deleted)
-    cat = SimpleNamespace(agent_key="agent", file_manager=None)
+    cat = SimpleNamespace(agent_key="agent", file_manager=_KeptFileManager())
 
     async def fake_setup(self, _cat):
         self.cat, self.stray = _cat, None
@@ -64,7 +72,6 @@ def reindex(monkeypatch):
         return collected
 
     monkeypatch.setattr(engine, "collect_phases", fake_collect)
-    monkeypatch.setattr(chunks, "read_source_bytes", lambda *args, **kwargs: b"kept")
 
     async def fake_status(*args, **kwargs):
         return None

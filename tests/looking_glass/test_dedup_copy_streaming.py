@@ -22,6 +22,8 @@ from cat.core_plugins.base_plugin.file_managers.custom import LocalFileManager
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.rabbit_hole import RabbitHole, chunks
 from cat.rabbit_hole.phases import (
+    REUSE_ORIGIN_AT_METADATA,
+    REUSE_ORIGIN_KEY_METADATA,
     EmbeddingPhase,
     IngestionSource,
     ParsingChunkingPhase,
@@ -855,3 +857,87 @@ async def test_embedding_copy_retry_after_partial_failure_replaces_everything(tm
     stored_hooks = _stored_hook_calls(cat.plugin_manager)
     assert len(stored_hooks) == 1
     assert {p.id for p in stored_hooks[0][2][0]} == {p.id for p in final}
+
+
+# --- copy_origin bounded paging (failing-first before the implementation) -----------------------------------------
+
+
+def _origin_points(count, source="copy.pdf", origin_index=None, origin_key="origin-key", origin_at=123.5):
+    points = _old_points(count, source=source)
+    if origin_index is not None:
+        points[origin_index].payload["metadata"].update({
+            REUSE_ORIGIN_KEY_METADATA: origin_key,
+            REUSE_ORIGIN_AT_METADATA: origin_at,
+        })
+    return points
+
+
+async def test_embedding_copy_origin_pages_with_finite_limits_and_stops_at_the_origin(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    files = _Files(tmp_path)
+    handler = _Handler(_origin_points(5, origin_index=3))
+    cat = _Cat(files, handler=handler)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+
+    origin = await phase.copy_origin(IngestionSource("agent", None, "copy.pdf"), cat)
+
+    assert origin == ("origin-key", 123.5)
+    assert handler.reads and all(r["limit"] == 2 for r in handler.reads)
+    assert all(r["limit"] is not None for r in handler.reads)
+    assert [r["offset"] for r in handler.reads] == [None, "2"]
+    assert all(r["with_vectors"] is False for r in handler.reads)
+    assert all(r["metadata"] == {"source": "copy.pdf"} for r in handler.reads)
+
+
+async def test_embedding_copy_origin_stops_on_the_first_page_when_the_origin_is_there(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    files = _Files(tmp_path)
+    handler = _Handler(_origin_points(5, origin_index=0))
+    cat = _Cat(files, handler=handler)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+
+    origin = await phase.copy_origin(IngestionSource("agent", None, "copy.pdf"), cat)
+
+    assert origin == ("origin-key", 123.5)
+    assert len(handler.reads) == 1
+    assert handler.reads[0]["limit"] == 2 and handler.reads[0]["offset"] is None
+
+
+async def test_embedding_copy_origin_pages_all_points_when_no_origin_is_stored(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    files = _Files(tmp_path)
+    handler = _Handler(_origin_points(5))
+    cat = _Cat(files, handler=handler)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+
+    origin = await phase.copy_origin(IngestionSource("agent", None, "copy.pdf"), cat)
+
+    assert origin == (None, None)
+    assert [r["limit"] for r in handler.reads] == [2, 2, 2]
+    assert [r["offset"] for r in handler.reads] == [None, "2", "4"]
+
+
+async def test_embedding_copy_origin_returns_none_on_empty_store_or_read_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    files = _Files(tmp_path)
+    empty = _Handler([])
+    cat = _Cat(files, handler=empty)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+
+    assert await phase.copy_origin(IngestionSource("agent", None, "copy.pdf"), cat) == (None, None)
+    assert len(empty.reads) == 1 and empty.reads[0]["limit"] == 2 and empty.reads[0]["offset"] is None
+
+    class _FailingHandler(_Handler):
+        async def get_all_tenant_points(self, collection_name, limit=None, offset=None, metadata=None, with_vectors=True):
+            self.reads.append({
+                "collection": collection_name, "limit": limit, "offset": offset,
+                "metadata": metadata, "with_vectors": with_vectors,
+            })
+            raise ConnectionError("vector store down")
+
+    failing = _FailingHandler()
+    cat = _Cat(files, handler=failing)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+
+    assert await phase.copy_origin(IngestionSource("agent", None, "copy.pdf"), cat) == (None, None)
+    assert len(failing.reads) == 1 and failing.reads[0]["limit"] == 2
