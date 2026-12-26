@@ -7,6 +7,7 @@ the ``_chunks_payload`` JSON format) plus the new behavior: ``_split_text`` awai
 short-chunk merge on the ingestion lane, and ``read_chunks_payload`` drops the raw JSON bytes
 before constructing the ``Document`` objects.
 """
+import asyncio
 import inspect
 import json
 import os
@@ -58,6 +59,33 @@ class RecordingChunker:
         if self.output is not None:
             return self.output(docs) if callable(self.output) else list(self.output)
         return docs
+
+
+class EmbeddedRecordingChunker(RecordingChunker):
+    """A chunker exposing ``_ensure_embedder`` bound to the event loop it was created on.
+
+    ``_ensure_embedder`` awaits a future created on the main loop: awaiting it from another loop
+    raises ``RuntimeError: ... attached to a different loop``, so the test proves the embedder is
+    resolved on the main loop before the chunker runs on the ingestion lane.
+    """
+
+    def __init__(self, output=None):
+        super().__init__(output=output)
+        self.ensure_threads = []
+        self.embedder = None
+        self._loop = asyncio.get_running_loop()
+        self._embedder_future = self._loop.create_future()
+
+    async def _ensure_embedder(self):
+        self.ensure_threads.append(threading.current_thread())
+        if self.embedder is None:
+            if asyncio.get_running_loop() is self._loop:
+                self._loop.call_soon(self._embedder_future.set_result, "embedder-from-main-loop")
+            self.embedder = await self._embedder_future
+
+    async def split_documents(self, documents):
+        await self._ensure_embedder()
+        return await super().split_documents(documents)
 
 
 class FakeCat:
@@ -255,6 +283,32 @@ async def test_split_text_runs_chunker_and_merge_on_ingestion_lane_and_hook_on_l
     assert chunker_thread.name.startswith("cat-ingestion")
     assert merge_threads and merge_threads[0] is not loop_thread
     assert merge_threads[0].name.startswith("cat-ingestion")
+
+
+async def test_split_text_resolves_embedded_chunker_embedder_on_main_loop(fresh_pool):
+    docs, split = _split_fixture()
+    loop_thread = threading.current_thread()
+    plugin_manager = RecordingPluginManager()
+    chunker = EmbeddedRecordingChunker(output=split)
+    rabbit_hole = _rabbit_hole(FakeCat(chunker, plugin_manager))
+
+    result = await rabbit_hole._split_text(docs)
+
+    assert plugin_manager.calls[0][1] is loop_thread
+    assert chunker.ensure_threads[0] is loop_thread
+    assert chunker.embedder == "embedder-from-main-loop"
+    assert chunker.calls[0][0] is not loop_thread
+    assert chunker.calls[0][0].name.startswith("cat-ingestion")
+    assert [(d.page_content, d.metadata) for d in result] == [
+        (
+            ("alpha " * 30).rstrip() + "\n\nshort",
+            {
+                "source": "a.txt", "page": 1, "chunk_index": 0,
+                "_merge_count": 2, "_is_merged": True,
+            },
+        ),
+        ("beta " * 30, {"source": "a.txt", "page": 2, "chunk_index": 2}),
+    ]
 
 
 def test_read_chunks_payload_releases_raw_bytes_before_constructing_documents(monkeypatch):

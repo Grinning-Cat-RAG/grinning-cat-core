@@ -2428,6 +2428,12 @@ class RabbitHole:
             "before_rabbithole_splits_documents", docs, caller=self._resolve_caller(False),
         )
 
+        # Resolve the embedder of an embedded chunker on the main loop: its async Redis client is bound to this loop,
+        # so awaiting _ensure_embedder inside the ingestion thread's new loop would fail with a cross-loop error.
+        ensure_embedder = getattr(self.cat.chunker, "_ensure_embedder", None)
+        if callable(ensure_embedder):
+            await ensure_embedder()
+
         # split docs and join each short chunk with the previous one, instead of deleting them:
         # both are CPU-bound, so run them off the event loop on the ingestion lane
         def split_and_merge() -> List[Document]:
