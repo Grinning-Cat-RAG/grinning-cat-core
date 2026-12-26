@@ -112,7 +112,7 @@ def env(monkeypatch):
 
 
 def kept_bytes(monkeypatch, value):
-    monkeypatch.setattr(chunks, "read_source_bytes", lambda *args, **kwargs: value)
+    monkeypatch.setattr(chunks, "source_bytes_kept", lambda *args, **kwargs: value is not None)
 
 
 async def test_lost_file_without_row_creates_a_visible_error_row(env):

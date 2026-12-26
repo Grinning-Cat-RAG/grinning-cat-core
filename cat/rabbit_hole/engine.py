@@ -457,12 +457,12 @@ async def _stored_points(cat, source: IngestionSource) -> int | None:
         metadata["chat_id"] = source.chat_id
     try:
         points, _ = await cat.vector_memory_handler.get_all_tenant_points(
-            collection, metadata=metadata, with_vectors=False,
+            collection, metadata=metadata, with_vectors=False, limit=1,
         )
     except Exception as e:  # noqa: BLE001 - a store failure is not proof that the points are gone
         log.warning(f"Agent id: {source.agent_id}. Cannot check the stored points of {source.name}: {e}")
         return None
-    return len(points)
+    return len(points or [])
 
 
 async def store_grounded_freshness(ordered, tags, diary, cat, source: IngestionSource) -> bool:

@@ -21,6 +21,7 @@ read and reset the states through this module.
 """
 import asyncio
 import hashlib
+import inspect
 import os
 import re
 import time
@@ -309,7 +310,7 @@ async def _has_points(ccat, agent_id: str, chat_id: str | None, source: str) -> 
     metadata = {"source": source} | ({"chat_id": chat_id} if chat_id is not None else {})
     try:
         points, _ = await ccat.vector_memory_handler.get_all_tenant_points(
-            collection, metadata=metadata, with_vectors=False,
+            collection, metadata=metadata, with_vectors=False, limit=1,
         )
     except Exception as e:  # noqa: BLE001 - a store failure must not purge anything
         log.error(f"Agent id: {agent_id}. Ingestion reconcile: cannot read the points of {source}: {e}")
@@ -317,20 +318,51 @@ async def _has_points(ccat, agent_id: str, chat_id: str | None, source: str) -> 
     return bool(points)
 
 
-async def _canonical_urls(ccat, collection: str, chat_id: str | None) -> set | None:
-    """The URL sources still derivable from the web points of a scope (``None`` when the store cannot be read)."""
+def _supports_paging(method) -> bool:
+    """Whether a vector handler method accepts the ``limit``/``offset`` paging arguments."""
     try:
-        points, _ = await ccat.vector_memory_handler.get_all_tenant_points_from_web(collection)
-    except Exception as e:  # noqa: BLE001 - a store failure must not purge anything
-        log.error(f"Ingestion reconcile: cannot read the web points of {collection}: {e}")
-        return None
-    sources = set()
-    for point in points:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return True
+    return "limit" in parameters and "offset" in parameters
+
+
+def _collect_url_sources(points, chat_id: str | None, sources: set) -> None:
+    """Add the URL sources of the scope found in a page of web points to ``sources``."""
+    for point in points or []:
         metadata = (point.payload or {}).get("metadata") or {}
         if metadata.get("chat_id") != chat_id:
             continue
         if metadata.get("source"):
             sources.add(metadata["source"])
+
+
+async def _canonical_urls(ccat, collection: str, chat_id: str | None) -> set | None:
+    """The URL sources still derivable from the web points of a scope (``None`` when the store cannot be read)."""
+    from cat.rabbit_hole.batching import point_batch_size
+
+    handler = ccat.vector_memory_handler
+    sources: set = set()
+    try:
+        if _supports_paging(handler.get_all_tenant_points_from_web):
+            page_size = point_batch_size()
+            offset = None
+            while True:
+                points, next_offset = await handler.get_all_tenant_points_from_web(
+                    collection, limit=page_size, offset=offset,
+                )
+                _collect_url_sources(points, chat_id, sources)
+                if next_offset is None:
+                    break
+                offset = next_offset
+        else:
+            points, _ = await handler.get_all_tenant_points_from_web(collection)
+            _collect_url_sources(points, chat_id, sources)
+    except Exception as e:  # noqa: BLE001 - a store failure must not purge anything
+        log.error(f"Ingestion reconcile: cannot read the web points of {collection}: {e}")
+        return None
     return sources
 
 

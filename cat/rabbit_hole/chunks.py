@@ -581,6 +581,16 @@ def read_source_bytes(file_manager, agent_id: str, chat_id: str | None, source: 
     return file_manager.read_file(_name(source, ".source"), folder)
 
 
+def source_bytes_kept(file_manager, agent_id: str, chat_id: str | None, source: str) -> bool:
+    """Whether the bytes of the source are kept: the uploaded file if stored, else the copy kept by the RabbitHole.
+
+    Checks existence only (no byte read): the same files ``read_source_bytes`` would read."""
+    folder = owner_folder(agent_id, chat_id)
+    if not is_url(source) and file_manager.file_exists(source, folder):
+        return True
+    return file_manager.file_exists(_name(source, ".source"), folder)
+
+
 def delete_all(file_manager, agent_id: str, chat_id: str | None, source: str, keep_source: bool = False):
     """Remove the files the RabbitHole keeps for the source, but its bytes when ``keep_source`` (idempotent)."""
     folder = owner_folder(agent_id, chat_id)

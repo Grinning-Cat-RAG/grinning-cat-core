@@ -1222,8 +1222,8 @@ class RabbitHole:
         source = IngestionSource(ccat.agent_key, chat_id, name, "url" if fnc_is_url(name) else "file")
         try:
             async with engine.source_lock(source):
-                kept = await asyncio.to_thread(chunks.read_source_bytes, ccat.file_manager, ccat.agent_key, chat_id, name)
-                if kept is None and source.type == "file":
+                kept = await asyncio.to_thread(chunks.source_bytes_kept, ccat.file_manager, ccat.agent_key, chat_id, name)
+                if not kept and source.type == "file":
                     # The bytes are gone: keep the loss visible as an ingestion error instead of leaving a stale or
                     # missing row (the user must upload the file again). A URL without kept bytes is downloaded again.
                     if await crud_ingestions.get_status(ccat.agent_key, chat_id, name) is None:
@@ -1294,16 +1294,33 @@ class RabbitHole:
         )
         if kept is None and source.type == "file":
             return False
-        points, _ = await ccat.vector_memory_handler.get_all_tenant_points(
-            self._collection(source.chat_id), metadata=self._source_filter(source), with_vectors=False,
-        )
-        if not points and require_points:
-            return False
+        page_size = point_batch_size()
         shared: Dict = {}
-        for index, point in enumerate(points):
-            metadata = (point.payload or {}).get("metadata") or {}
-            shared = dict(metadata) if index == 0 else {k: v for k, v in shared.items() if metadata.get(k, _MISSING) == v}
+        first_point = True
+        first_page = True
+        offset = None
+        while True:
+            page, next_offset = await ccat.vector_memory_handler.get_all_tenant_points(
+                self._collection(source.chat_id), metadata=self._source_filter(source), with_vectors=False,
+                limit=page_size, offset=offset,
+            )
+            page = page or []
+            if first_page:
+                first_page = False
+                if not page and require_points:
+                    return False
+            for point in page:
+                metadata = (point.payload or {}).get("metadata") or {}
+                if first_point:
+                    shared = dict(metadata)
+                    first_point = False
+                else:
+                    shared = {k: v for k, v in shared.items() if metadata.get(k, _MISSING) == v}
+            if next_offset is None:
+                break
+            offset = next_offset
         content_type = guess_file_type(BytesIO(kept))[0] if kept is not None else None
+        del kept
         if content_type in (None, "text/plain"):
             content_type = mimetypes.guess_type(source.name)[0] or content_type
         await crud_ingestions.create_status(
