@@ -43,6 +43,9 @@ def get_supported_env_variables():
         # opt-in token-budget split of oversized chunks in the embedding phase
         "CAT_INGESTION_SPLIT_OVERSIZED": "false",
         "CAT_INGESTION_SPLIT_MAX_TOKENS": "512",
+        # batch sizes of the embedding phase (texts per embed call, points per vector-DB write/delete)
+        "CAT_INGESTION_EMBED_BATCH_SIZE": "64",
+        "CAT_INGESTION_POINT_BATCH_SIZE": "256",
     }
 
 

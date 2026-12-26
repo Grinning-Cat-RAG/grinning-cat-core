@@ -119,6 +119,8 @@ def validate_env() -> EnvReport:
     # --- ingestion ------------------------------------------------------------------------------------------------
     _check_bool(report, "CAT_INGESTION_SPLIT_OVERSIZED")
     _check_number(report, "CAT_INGESTION_SPLIT_MAX_TOKENS", int, min_value=1)
+    _check_number(report, "CAT_INGESTION_EMBED_BATCH_SIZE", int, min_value=1)
+    _check_number(report, "CAT_INGESTION_POINT_BATCH_SIZE", int, min_value=1)
 
     # --- CORS / Origin allow-list ---------------------------------------------------------------------------------
     for origin in parse_allowed_origins() or []:
