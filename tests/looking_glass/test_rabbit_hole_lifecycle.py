@@ -121,7 +121,7 @@ def install(world: World, cheshire_cat, monkeypatch):
         return await original_hook(self, name, *args, caller=caller)
 
     real_parse = RabbitHole._parse_to_docs
-    real_embed = RabbitHole._embed_documents
+    real_embed = RabbitHole._iter_embed_document_batches
 
     async def parse(self, source, file_bytes, content_type, transaction=None):
         fault = CURRENT["world"].faults.get(source)
@@ -141,7 +141,8 @@ def install(world: World, cheshire_cat, monkeypatch):
         await asyncio.sleep(0)  # the embedding awaits, as a real one would (and the crash can land here)
         if CURRENT["world"].faults.get(source) == "embed":
             raise ConnectionError("embedder down")
-        return await real_embed(self, docs, source, *args)
+        async for batch in real_embed(self, docs, source, *args):
+            yield batch
 
     from cat.rabbit_hole import phases as phases_module
     real_settings = phases_module.service_settings
@@ -156,7 +157,7 @@ def install(world: World, cheshire_cat, monkeypatch):
     monkeypatch.setenv("CAT_INGESTION_LOCK_TIMEOUT_SECONDS", "2")
     monkeypatch.setattr(manager_class, "execute_hook", execute_hook)
     monkeypatch.setattr(RabbitHole, "_parse_to_docs", parse)
-    monkeypatch.setattr(RabbitHole, "_embed_documents", embed)
+    monkeypatch.setattr(RabbitHole, "_iter_embed_document_batches", embed)
     monkeypatch.setattr(phases_module, "service_settings", service_settings)
 
     async def initialize(self, embedder_name, embedder_size):

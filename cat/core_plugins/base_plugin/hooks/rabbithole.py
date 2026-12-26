@@ -170,7 +170,8 @@ def after_rabbithole_stored_documents(source, stored_points: List[PointStruct], 
         source: str
             Name of ingested file/url (the requested filename/url when the source could not be resolved).
         stored_points: List[PointStruct]
-            List of PointStruct just inserted into the db; empty when the ingestion failed.
+            List of PointStruct just inserted into the db (id and payload; ``vector`` is empty), one per stored
+            point; empty when the ingestion failed. Fired exactly once per ingested source.
         cat: CheshireCat
             Cheshire Cat instance.
     """

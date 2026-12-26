@@ -236,13 +236,14 @@ def files(monkeypatch):
 def embeds(monkeypatch):
     """The sources whose chunks were actually embedded (a copy bypasses the embedder)."""
     calls = []
-    real = RabbitHole._embed_documents
+    real = RabbitHole._iter_embed_document_batches
 
     async def counting(self, docs, source, *args, **kwargs):
         calls.append(source)
-        return await real(self, docs, source, *args, **kwargs)
+        async for batch in real(self, docs, source, *args, **kwargs):
+            yield batch
 
-    monkeypatch.setattr(RabbitHole, "_embed_documents", counting)
+    monkeypatch.setattr(RabbitHole, "_iter_embed_document_batches", counting)
     return calls
 
 

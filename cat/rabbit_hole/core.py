@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Tuple
 
 from httpx import AsyncClient
 from langchain_core.documents.base import Blob, Document
@@ -22,6 +22,7 @@ from langchain_core.documents.base import Blob, Document
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds.ingestions import IngestionStatus
 from cat.rabbit_hole import chunks, engine
+from cat.rabbit_hole.batching import embed_batch_size, point_batch_size
 from cat.rabbit_hole.diagnosis import (
     DOCTOR_BOILERPLATE_RATIO,
     DOCTOR_DUP_VECTOR_RATIO,
@@ -145,6 +146,14 @@ async def run_in_ingestion_executor(func, *args, **kwargs):
     return await asyncio.get_running_loop().run_in_executor(
         _get_ingestion_pool(), functools.partial(func, *args, **kwargs)
     )
+
+
+def _point_id_key(point_id) -> str:
+    """Canonical key of a point id for comparisons: Qdrant normalizes UUIDs to their hyphenated form."""
+    try:
+        return str(uuid.UUID(str(point_id)))
+    except (ValueError, AttributeError, TypeError):
+        return str(point_id)
 
 
 def _strip_image_payload(docs) -> None:
@@ -1371,6 +1380,10 @@ class RabbitHole:
                 log.error(f"Failed to send error notification: {notify_error}")
 
     async def _stored_points_hook(self, source: str, points: List[PointStruct]):
+        """Notify ``after_rabbithole_stored_documents`` once per ingested source with the stored points.
+
+        The points are lightweight: id and payload only, with an empty ``vector`` (the vectors are not kept in memory
+        after the write)."""
         await self.cat.plugin_manager.execute_hook(
             "after_rabbithole_stored_documents", source, points, caller=self._resolve_caller(False),
         )
@@ -1980,24 +1993,44 @@ class RabbitHole:
                 )
         row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
         file_hash = next((d.metadata.get("hash") for d in docs if d.metadata.get("hash")), None)
-        points = await self._embed_documents(
-            docs, source.name, row.get("metadata") or {}, file_hash, images, source_bytes, source.chat_id,
-        )
-        if not points:
-            return PhaseResult(status="error", reason=f"Nothing to embed in the source '{source.name}'.")
 
-        # replace the points of the source: the new ones first, then the old ones go (no moment without the source)
+        # replace the points of the source: the new ones are written batch by batch, then the old ones go (no moment
+        # without the source). Only the ids and lightweight hook points are kept in memory, never the vectors.
         collection = self._collection(source.chat_id)
         handler = self.cat.vector_memory_handler
-        old, _ = await handler.get_all_tenant_points(collection, metadata=self._source_filter(source), with_vectors=False)
-        await handler.add_points_to_tenant(collection_name=collection, points=points)
-        new_ids = {p.id for p in points}
-        old_ids = [p.id for p in old or [] if p.id not in new_ids]
-        if old_ids:
-            await handler.delete_tenant_points_by_ids(collection, old_ids)
+        new_ids: set = set()
+        hook_points: List[PointStruct] = []
+        stored = 0
+        async for batch in self._iter_embed_document_batches(
+            docs, source.name, row.get("metadata") or {}, file_hash, images, source_bytes, source.chat_id,
+        ):
+            await handler.add_points_to_tenant(collection_name=collection, points=batch)
+            stored += len(batch)
+            for point in batch:
+                new_ids.add(_point_id_key(point.id))
+                hook_points.append(PointStruct(id=point.id, payload=point.payload, vector=[]))
+        if not stored:
+            return PhaseResult(status="error", reason=f"Nothing to embed in the source '{source.name}'.")
 
-        await self._stored_points_hook(source.name, points)
-        return PhaseResult(status="done", processed=len(points))
+        # Page the old points and collect the stale ids BEFORE deleting: the GraphRAG handler's offset is a numeric
+        # skip, so deleting while paging would shift the rows and skip points.
+        page_size = point_batch_size()
+        stale_ids: List = []
+        offset = None
+        while True:
+            old, next_offset = await handler.get_all_tenant_points(
+                collection, metadata=self._source_filter(source), with_vectors=False,
+                limit=page_size, offset=offset,
+            )
+            stale_ids.extend(p.id for p in old or [] if _point_id_key(p.id) not in new_ids)
+            if next_offset is None:
+                break
+            offset = next_offset
+        for start in range(0, len(stale_ids), page_size):
+            await handler.delete_tenant_points_by_ids(collection, stale_ids[start:start + page_size])
+
+        await self._stored_points_hook(source.name, hook_points)
+        return PhaseResult(status="done", processed=stored)
 
     async def delete_embedding(self, source: IngestionSource, cat) -> None:
         await self.cat.vector_memory_handler.delete_tenant_points(
@@ -2235,7 +2268,7 @@ class RabbitHole:
             "before_rabbithole_stores_documents", docs, caller=self._resolve_caller(False),
         )
 
-    async def _embed_documents(
+    async def _iter_embed_document_batches(
         self,
         docs: List[Document],
         source: str,
@@ -2244,11 +2277,15 @@ class RabbitHole:
         images: List[Dict] | None,
         source_bytes: bytes | None,
         chat_id: str | None,
-    ) -> List[PointStruct]:
-        """The points of the chunks (and of the images, built by the plugins), embedded with the active embedder.
+    ) -> AsyncIterator[List[PointStruct]]:
+        """Yield the points of the chunks (and of the images, built by the plugins) in bounded batches.
 
-        ``images`` holds reference-based entries: non-PDF entries may carry ``image_bytes``; streaming PDF entries carry
-        only metadata (no bytes/base64) and the multimodal plugin reads each image from ``.rabbithole`` one at a time."""
+        The chunks are finalized and split once on the full list, then embedded in batches of at most
+        ``embed_batch_size()`` texts, each batch built 1:1 with the stored points in input order. After the text
+        batches, the multimodal plugin builds the image points once (``rabbithole_stores_image_points``) and they are
+        yielded in slices of ``embed_batch_size()``. ``images`` holds reference-based entries: non-PDF entries may
+        carry ``image_bytes``; streaming PDF entries carry only metadata (no bytes/base64) and the multimodal plugin
+        reads each image from ``.rabbithole`` one at a time."""
         plugin_manager = self.cat.plugin_manager
 
         # Finalize the document list so no chunk exceeds the active embedder's max_input_tokens, right before the
@@ -2271,16 +2308,21 @@ class RabbitHole:
                 split_oversized, docs, budget, getattr(embedder, "_estimate_tokens", None),
             )
 
-        # embed the non-empty docs, 1:1 with the stored points
+        # embed the non-empty docs, 1:1 with the stored points, in bounded batches
         valid_documents = list(filter(lambda doc_: doc_.page_content.strip(), docs))
-        storing_vectors = await run_in_ingestion_executor(
-            lambda: embedder.embed_documents([doc_.page_content for doc_ in valid_documents])
-        ) if valid_documents else []
-        points = [PointStruct(
-            id=uuid.uuid4().hex,
-            payload=doc.model_dump(),
-            vector=vector,
-        ) for doc, vector in zip(valid_documents, storing_vectors)]
+        batch_size = embed_batch_size()
+        for start in range(0, len(valid_documents), batch_size):
+            batch_docs = valid_documents[start:start + batch_size]
+            storing_vectors = await run_in_ingestion_executor(
+                lambda batch_docs=batch_docs: embedder.embed_documents([doc_.page_content for doc_ in batch_docs])
+            )
+            batch = [PointStruct(
+                id=uuid.uuid4().hex,
+                payload=doc.model_dump(),
+                vector=vector,
+            ) for doc, vector in zip(batch_docs, storing_vectors)]
+            if batch:
+                yield batch
 
         # If a multimodal plugin collected images for this source, let it build the image
         # points (embed_images + save_file + PointStruct metadata): the core only appends
@@ -2292,7 +2334,31 @@ class RabbitHole:
                 [], images, source, source_bytes, metadata, file_hash, chat_id,
                 caller=self._resolve_caller(True),
             )
-            points.extend(image_points or [])
+            image_points = image_points or []
+            for start in range(0, len(image_points), batch_size):
+                yield image_points[start:start + batch_size]
+
+    async def _embed_documents(
+        self,
+        docs: List[Document],
+        source: str,
+        metadata: Dict,
+        file_hash: str | None,
+        images: List[Dict] | None,
+        source_bytes: bytes | None,
+        chat_id: str | None,
+    ) -> List[PointStruct]:
+        """The points of the chunks (and of the images, built by the plugins), embedded with the active embedder.
+
+        Collects every batch of ``_iter_embed_document_batches`` into one list (used by ``store_documents``, which
+        writes them in one call). ``images`` holds reference-based entries: non-PDF entries may carry ``image_bytes``;
+        streaming PDF entries carry only metadata (no bytes/base64) and the multimodal plugin reads each image from
+        ``.rabbithole`` one at a time."""
+        points: List[PointStruct] = []
+        async for batch in self._iter_embed_document_batches(
+            docs, source, metadata, file_hash, images, source_bytes, chat_id,
+        ):
+            points.extend(batch)
         return points
 
     async def store_documents(
