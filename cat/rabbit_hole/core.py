@@ -2043,6 +2043,12 @@ class RabbitHole:
         for start in range(0, len(stale_ids), page_size):
             await handler.delete_tenant_points_by_ids(collection, stale_ids[start:start + page_size])
 
+        # The optional finalizer of the vector handler (GraphRAG): build the derived structure graph ONCE after every
+        # batch is stored and the stale points are gone, instead of on every embedding batch.
+        finalize: Any = getattr(handler, "finalize_source_graph", None)
+        if callable(finalize):
+            await finalize(collection_name=collection, source=source.name, chat_id=source.chat_id)
+
         await self._stored_points_hook(source.name, hook_points)
         return PhaseResult(status="done", processed=stored)
 

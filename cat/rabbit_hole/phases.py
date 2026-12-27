@@ -663,6 +663,12 @@ class EmbeddingPhase(IngestionPhase):
         for start in range(0, len(stale_ids), page_size):
             await handler.delete_tenant_points_by_ids(collection, stale_ids[start:start + page_size])
 
+        # The optional finalizer of the vector handler (GraphRAG): build the derived structure graph ONCE after every
+        # donor page is copied and the stale points are gone.
+        finalize: Any = getattr(handler, "finalize_source_graph", None)
+        if callable(finalize):
+            await finalize(collection_name=collection, source=source.name, chat_id=source.chat_id)
+
         await self.rabbit_hole._stored_points_hook(source.name, hook_points)
         log.info(f"Agent id: {source.agent_id}. Reused the embeddings of {donor.name} for {source.name}.")
         return PhaseResult(status="done", processed=processed)

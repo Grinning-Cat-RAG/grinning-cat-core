@@ -505,3 +505,111 @@ async def test_finalize_and_split_run_once_on_the_full_docs_list(monkeypatch, st
     assert len(finalize_calls[0][1][0]) == 5
     assert len(split_calls) == 1 and len(split_calls[0][0]) == 5
     assert [len(call) for call in embedder.calls] == [2, 2, 1]
+
+
+# --- optional finalizer hook (GraphRAG derived graph built once after the embedding) ------------------------------
+
+
+class FinalizingHandler(NumericSkipHandler):
+    """A handler exposing the optional ``finalize_source_graph`` finalizer: records its calls in the same call log
+    as the writes, so the order (after every upsert and stale delete) is observable."""
+
+    def __init__(self, points=None, fail=False):
+        super().__init__(points)
+        self.finalize_calls = []
+        self.fail = fail
+
+    async def finalize_source_graph(self, collection_name, source, chat_id=None):
+        self.calls.append(("finalize", collection_name, source, chat_id))
+        self.finalize_calls.append((collection_name, source, chat_id))
+        if self.fail:
+            raise RuntimeError("finalize failed")
+
+
+async def test_finalizer_called_once_after_all_batches_and_stale_deletion(monkeypatch, status):
+    monkeypatch.setenv("CAT_INGESTION_EMBED_BATCH_SIZE", "2")
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    handler = FinalizingHandler({COLLECTION: old_points_for(5)})
+    cat = FakeCat(handler=handler)
+    rh = rabbit_hole(cat)
+    pending(rh, docs_for(5))
+
+    result = await rh._embedding(IngestionSource("agent", None, "doc.txt"))
+
+    assert result.status == "done" and result.processed == 5
+    assert handler.finalize_calls == [(COLLECTION, "doc.txt", None)]
+    kinds = [call[0] for call in handler.calls]
+    assert kinds.count("finalize") == 1
+    finalize_at = kinds.index("finalize")
+    assert finalize_at > max(i for i, kind in enumerate(kinds) if kind == "upsert")
+    assert finalize_at > max(i for i, kind in enumerate(kinds) if kind == "delete")
+    assert finalize_at == len(kinds) - 1
+
+
+async def test_finalizer_receives_the_chat_id_of_the_source(monkeypatch, status):
+    monkeypatch.setenv("CAT_INGESTION_EMBED_BATCH_SIZE", "2")
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    handler = FinalizingHandler()
+    cat = FakeCat(handler=handler)
+    rh = rabbit_hole(cat)
+    pending(rh, docs_for(3, source="chat.txt"), source="chat.txt")
+
+    result = await rh._embedding(IngestionSource("agent", "chat-1", "chat.txt"))
+
+    assert result.status == "done"
+    assert handler.finalize_calls == [(str(VectorMemoryType.EPISODIC), "chat.txt", "chat-1")]
+
+
+async def test_handler_without_finalizer_still_works(monkeypatch, status):
+    monkeypatch.setenv("CAT_INGESTION_EMBED_BATCH_SIZE", "2")
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    handler = NumericSkipHandler()
+    assert not hasattr(handler, "finalize_source_graph")
+    cat = FakeCat(handler=handler)
+    rh = rabbit_hole(cat)
+    pending(rh, docs_for(3))
+
+    result = await rh._embedding(IngestionSource("agent", None, "doc.txt"))
+
+    assert result.status == "done" and result.processed == 3
+
+
+async def test_finalizer_failure_propagates_like_a_phase_error(monkeypatch, status):
+    monkeypatch.setenv("CAT_INGESTION_EMBED_BATCH_SIZE", "2")
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    handler = FinalizingHandler({COLLECTION: old_points_for(3)}, fail=True)
+    plugin_manager = FakePluginManager()
+    cat = FakeCat(handler=handler, plugin_manager=plugin_manager)
+    rh = rabbit_hole(cat)
+    pending(rh, docs_for(3))
+
+    with pytest.raises(RuntimeError, match="finalize failed"):
+        await rh._embedding(IngestionSource("agent", None, "doc.txt"))
+
+    assert handler.finalize_calls == [(COLLECTION, "doc.txt", None)]
+    # the points were written and the stale ones deleted before the finalizer failed
+    assert len(handler.collections[COLLECTION]) == 3
+    assert all(not str(p.id).startswith("old-") for p in handler.collections[COLLECTION])
+    assert plugin_manager.calls_named("after_rabbithole_stored_documents") == []
+
+
+async def test_finalizer_not_called_when_nothing_stored_or_a_batch_fails(monkeypatch, status):
+    monkeypatch.setenv("CAT_INGESTION_EMBED_BATCH_SIZE", "2")
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    # nothing to embed: the same error, before the finalizer
+    handler = FinalizingHandler()
+    cat = FakeCat(handler=handler)
+    rh = rabbit_hole(cat)
+    pending(rh, [Document(page_content="  \n ")])
+    result = await rh._embedding(IngestionSource("agent", None, "doc.txt"))
+    assert result.status == "error" and result.reason == "Nothing to embed in the source 'doc.txt'."
+    assert handler.finalize_calls == []
+
+    # a batch fails: the exception propagates, the finalizer never runs
+    handler = FinalizingHandler()
+    cat = FakeCat(embedder=SpyEmbedder(fail_on_call=2), handler=handler)
+    rh = rabbit_hole(cat)
+    pending(rh, docs_for(5))
+    with pytest.raises(ConnectionError, match="embedder down"):
+        await rh._embedding(IngestionSource("agent", None, "doc.txt"))
+    assert handler.finalize_calls == []

@@ -941,3 +941,115 @@ async def test_embedding_copy_origin_returns_none_on_empty_store_or_read_failure
 
     assert await phase.copy_origin(IngestionSource("agent", None, "copy.pdf"), cat) == (None, None)
     assert len(failing.reads) == 1 and failing.reads[0]["limit"] == 2
+
+
+# --- optional finalizer hook (GraphRAG derived graph built once after the embedding copy) --------------------------
+
+
+class _FinalizingHandler(_Handler):
+    """A handler exposing the optional ``finalize_source_graph`` finalizer: records its calls in the same call log
+    as the writes, so the order (after every upsert and stale delete) is observable."""
+
+    def __init__(self, points=None, fail=False):
+        super().__init__(points)
+        self.finalize_calls = []
+        self.fail = fail
+
+    async def finalize_source_graph(self, collection_name, source, chat_id=None):
+        self.calls.append(("finalize", collection_name, source, chat_id))
+        self.finalize_calls.append((collection_name, source, chat_id))
+        if self.fail:
+            raise RuntimeError("finalize failed")
+
+
+async def test_embedding_copy_finalizer_called_once_after_all_pages_and_stale_deletion(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    files = _Files(tmp_path)
+    donor_name, copy_name = "donor.md", "copy.md"
+    handler = _FinalizingHandler(_donor_points(5, source=donor_name) + _old_points(5, source=copy_name))
+    cat = _Cat(files, handler=handler)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+    chunks.write_chunks(
+        files, "agent", None, copy_name,
+        [Document(page_content="chunk", metadata={"hash": FILE_HASH, "source": copy_name})],
+        [],
+    )
+    _patch_status(monkeypatch, "text/markdown")
+
+    result = await phase.copy(ReuseDonor("agent", None, donor_name), IngestionSource("agent", None, copy_name), cat)
+
+    assert result is not None and result.status == "done" and result.processed == 5
+    assert handler.finalize_calls == [(COLLECTION, copy_name, None)]
+    kinds = [call[0] for call in handler.calls]
+    assert kinds.count("finalize") == 1
+    finalize_at = kinds.index("finalize")
+    assert finalize_at > max(i for i, kind in enumerate(kinds) if kind == "upsert")
+    assert finalize_at > max(i for i, kind in enumerate(kinds) if kind == "delete")
+    assert finalize_at == len(kinds) - 1
+
+
+async def test_embedding_copy_handler_without_finalizer_still_works(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    files = _Files(tmp_path)
+    donor_name, copy_name = "donor.md", "copy.md"
+    handler = _Handler(_donor_points(3, source=donor_name))
+    assert not hasattr(handler, "finalize_source_graph")
+    cat = _Cat(files, handler=handler)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+    chunks.write_chunks(
+        files, "agent", None, copy_name,
+        [Document(page_content="chunk", metadata={"hash": FILE_HASH, "source": copy_name})],
+        [],
+    )
+    _patch_status(monkeypatch, "text/markdown")
+
+    result = await phase.copy(ReuseDonor("agent", None, donor_name), IngestionSource("agent", None, copy_name), cat)
+
+    assert result is not None and result.status == "done" and result.processed == 3
+
+
+async def test_embedding_copy_finalizer_failure_propagates(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    files = _Files(tmp_path)
+    donor_name, copy_name = "donor.md", "copy.md"
+    handler = _FinalizingHandler(
+        _donor_points(3, source=donor_name) + _old_points(3, source=copy_name), fail=True,
+    )
+    cat = _Cat(files, handler=handler)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+    chunks.write_chunks(
+        files, "agent", None, copy_name,
+        [Document(page_content="chunk", metadata={"hash": FILE_HASH, "source": copy_name})],
+        [],
+    )
+    _patch_status(monkeypatch, "text/markdown")
+
+    with pytest.raises(RuntimeError, match="finalize failed"):
+        await phase.copy(ReuseDonor("agent", None, donor_name), IngestionSource("agent", None, copy_name), cat)
+
+    assert handler.finalize_calls == [(COLLECTION, copy_name, None)]
+    final = [
+        p for p in handler.collections[COLLECTION]
+        if ((p.payload or {}).get("metadata") or {}).get("source") == copy_name
+    ]
+    assert len(final) == 3 and all(not str(p.id).startswith("old-") for p in final)
+
+
+async def test_embedding_copy_finalizer_not_called_when_donor_is_stale(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAT_INGESTION_POINT_BATCH_SIZE", "2")
+    files = _Files(tmp_path)
+    donor_name, copy_name = "donor.md", "copy.md"
+    handler = _FinalizingHandler(_donor_points(3, source=donor_name, hash_value="otherhash"))
+    cat = _Cat(files, handler=handler)
+    phase = EmbeddingPhase(_rabbit_hole(cat))
+    chunks.write_chunks(
+        files, "agent", None, copy_name,
+        [Document(page_content="chunk", metadata={"hash": FILE_HASH, "source": copy_name})],
+        [],
+    )
+    _patch_status(monkeypatch, "text/markdown")
+
+    with pytest.raises(ReuseStale):
+        await phase.copy(ReuseDonor("agent", None, donor_name), IngestionSource("agent", None, copy_name), cat)
+
+    assert handler.finalize_calls == []
