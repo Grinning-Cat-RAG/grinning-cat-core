@@ -140,7 +140,7 @@ def _split_fixture():
     ]
     split = [
         Document(page_content="alpha " * 30, metadata={"source": "a.txt", "page": 1, "chunk_index": 0}),
-        Document(page_content="short", metadata={"source": "a.txt", "page": 1, "chunk_index": 1}),
+        Document(page_content="short", metadata={"source": "a.txt", "page": 2, "chunk_index": 1}),
         Document(page_content="beta " * 30, metadata={"source": "a.txt", "page": 2, "chunk_index": 2}),
     ]
     return docs, split
@@ -162,6 +162,7 @@ async def test_split_text_characterization_chunk_outputs(fresh_pool):
             ("alpha " * 30).rstrip() + "\n\nshort",
             {
                 "source": "a.txt", "page": 1, "chunk_index": 0,
+                "page_start": 2, "page_end": 3,
                 "_merge_count": 2, "_is_merged": True,
             },
         ),
@@ -304,6 +305,7 @@ async def test_split_text_resolves_embedded_chunker_embedder_on_main_loop(fresh_
             ("alpha " * 30).rstrip() + "\n\nshort",
             {
                 "source": "a.txt", "page": 1, "chunk_index": 0,
+                "page_start": 2, "page_end": 3,
                 "_merge_count": 2, "_is_merged": True,
             },
         ),

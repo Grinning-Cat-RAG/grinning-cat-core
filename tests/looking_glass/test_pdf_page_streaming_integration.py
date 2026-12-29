@@ -401,7 +401,12 @@ async def test_parse_to_docs_streaming_single_mode_reconstruction_uses_delimiter
     assert len(chunker.inputs) == 1
     [reconstructed] = chunker.inputs[0]
     assert reconstructed.page_content == "first page\n--PAGE--\nsecond page"
-    assert reconstructed.metadata == {"source": "doc.pdf", "format": "PDF 1.7"}
+    assert reconstructed.metadata == {
+        "source": "doc.pdf",
+        "format": "PDF 1.7",
+        "page_start": 1,
+        "page_end": 2,
+    }
     assert "page" not in reconstructed.metadata and "page_number" not in reconstructed.metadata
     assert docs and docs[0].page_content == reconstructed.page_content
     tx.abort()

@@ -24,6 +24,7 @@ from langchain_core.document_loaders import BaseBlobParser
 from langchain_core.documents import Document
 
 from cat.log import log
+from cat.page_metadata import page_range_from_metadata
 
 if TYPE_CHECKING:
     from cat.core_plugins.base_plugin.parsers.mime_type_parser import MimeTypeBasedParser
@@ -215,12 +216,22 @@ def reconstruct_pdf_documents(
     the stripped page contents with ``pages_delimiter`` and keeps the metadata of the first page
     Document without its ``page`` key (or ``metadata`` when there are no pages), matching
     ``PyMuPDFParser``.
+
+    Single-mode page range contract (Option B): when there are page Documents and the first page
+    metadata has no valid page range (``page_range_from_metadata`` is ``None``), the reconstructed
+    Document gets ``page_start=1`` and ``page_end=len(page_docs)``. An existing valid range is
+    kept, and an empty ``page_docs`` sequence adds no page keys. This is metadata-only: chunk
+    boundaries are unchanged and the default ``mode="single"`` is kept (switching the default to
+    ``mode="page"``, Option A, remains gated on rag-eval).
     """
     if options.mode == "page":
         return list(page_docs)
     content = options.pages_delimiter.join(doc.page_content.strip() for doc in page_docs)
     if page_docs:
         base_metadata = {key: value for key, value in page_docs[0].metadata.items() if key != "page"}
+        if page_range_from_metadata(base_metadata) is None:
+            base_metadata["page_start"] = 1
+            base_metadata["page_end"] = len(page_docs)
     else:
         base_metadata = dict(metadata or {})
     return [Document(page_content=content, metadata=base_metadata)]

@@ -61,6 +61,78 @@ def test_split_oversized_leaves_small_documents_and_disabled_budget_untouched():
     assert [document.metadata["chunk_index"] for document in untouched] == [0, 1, 2]
 
 
+def test_split_narrows_page_range_per_piece():
+    first_text = "A" * 300
+    second_text = "B" * 300
+    document = Document(
+        page_content=first_text + second_text,
+        metadata={
+            "source": "paged",
+            "start_index": 0,
+            "chunk_index": 0,
+            "page_start": 1,
+            "page_end": 2,
+            "source_chunks": [
+                {"text": first_text, "metadata": {"page_number": 1}},
+                {"text": second_text, "metadata": {"page_number": 2}},
+            ],
+        },
+    )
+
+    split = split_oversized([document], max_tokens=50)
+
+    assert len(split) > 1
+    assert (split[0].metadata["page_start"], split[0].metadata["page_end"]) == (1, 1)
+    assert (split[-1].metadata["page_start"], split[-1].metadata["page_end"]) == (2, 2)
+    for piece in split:
+        start = piece.metadata["start_index"]
+        end = start + len(piece.page_content)
+        overlapping = [
+            element["metadata"]["page_number"]
+            for element in document.metadata["source_chunks"]
+            if element["text"] and start < (first_text + second_text).find(element["text"]) + len(element["text"])
+            and (first_text + second_text).find(element["text"]) < end
+        ]
+        assert piece.metadata["page_start"] == min(overlapping)
+        assert piece.metadata["page_end"] == max(overlapping)
+
+
+def test_split_without_source_chunks_keeps_range():
+    document = Document(
+        page_content=LONG_TEXT,
+        metadata={"source": "no-chunks", "start_index": 0, "chunk_index": 0, "page_start": 2, "page_end": 4},
+    )
+
+    split = split_oversized([document], max_tokens=50)
+
+    assert len(split) > 1
+    for piece in split:
+        assert (piece.metadata["page_start"], piece.metadata["page_end"]) == (2, 4)
+
+
+def test_split_normalizes_zero_based_page_in_source_chunks():
+    first_text = "A" * 300
+    second_text = "B" * 300
+    document = Document(
+        page_content=first_text + second_text,
+        metadata={
+            "source": "zero-based",
+            "start_index": 0,
+            "chunk_index": 0,
+            "source_chunks": [
+                {"text": first_text, "metadata": {"page": 0}},
+                {"text": second_text, "metadata": {"page": 1}},
+            ],
+        },
+    )
+
+    split = split_oversized([document], max_tokens=50)
+
+    assert len(split) > 1
+    assert (split[0].metadata["page_start"], split[0].metadata["page_end"]) == (1, 1)
+    assert (split[-1].metadata["page_start"], split[-1].metadata["page_end"]) == (2, 2)
+
+
 def _budget_with(monkeypatch, value):
     if value is None:
         monkeypatch.delenv("CAT_INGESTION_SPLIT_MAX_TOKENS", raising=False)

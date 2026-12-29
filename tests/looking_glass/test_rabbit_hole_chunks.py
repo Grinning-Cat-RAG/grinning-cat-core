@@ -1,13 +1,14 @@
 """The files the RabbitHole keeps for a source (``cat.rabbit_hole.chunks``) and their place among the agent's files."""
 import json
 import os
+from types import SimpleNamespace
 from typing import List
 
 import pytest
 from langchain_core.documents import Document
 
 from cat.core_plugins.base_plugin.file_managers.custom import LocalFileManager
-from cat.rabbit_hole import chunks
+from cat.rabbit_hole import RabbitHole, chunks
 from cat.services.factory.file_manager import DummyFileManager, FileResponse
 
 
@@ -537,3 +538,47 @@ def test_clean_stale_staging_recovers_and_preserves_final_artifacts(files):
     tx = chunks.ArtifactTransaction(files, "a1", None, "doc.pdf")
     assert _rabbit_hole_names(files) == final_names
     tx.abort()
+
+
+class _NoopHookManager:
+    async def execute_hook(self, name, value, *args, caller=None):
+        return value
+
+
+async def _prepared_metadata(metadata, custom=None):
+    rabbit_hole = RabbitHole()
+    rabbit_hole.cat = SimpleNamespace(plugin_manager=_NoopHookManager())
+    rabbit_hole.stray = None
+    docs = [Document(page_content="text", metadata=dict(metadata))]
+    result = await rabbit_hole._prepare_documents(docs, "doc.pdf", "hash-1", custom or {}, None)
+    prepared = dict(result[0].metadata)
+    prepared.pop("when")
+    return prepared
+
+
+async def test_prepare_documents_normalizes_page_metadata():
+    base = {"source": "doc.pdf", "hash": "hash-1"}
+    custom = {"author": "alice"}
+
+    # 0-based page -> 1-based range
+    assert await _prepared_metadata({"page": 0}, custom) == {
+        **base, **custom, "page": 0, "page_start": 1, "page_end": 1,
+    }
+    # 1-based page_number -> range
+    assert await _prepared_metadata({"page_number": 3}, custom) == {
+        **base, **custom, "page_number": 3, "page_start": 3, "page_end": 3,
+    }
+    # valid range is kept
+    assert await _prepared_metadata({"page_start": 2, "page_end": 5}, custom) == {
+        **base, **custom, "page_start": 2, "page_end": 5,
+    }
+    # invalid range is removed, then derived from 0-based page (2 -> 3)
+    assert await _prepared_metadata({"page_start": 5, "page_end": 2, "page": 2}) == {
+        **base, "page": 2, "page_start": 3, "page_end": 3,
+    }
+    # invalid range without a page: removed, nothing invented
+    assert await _prepared_metadata({"page_start": 0, "page_end": 0}) == base
+    # no page info: no range, custom metadata preserved
+    assert await _prepared_metadata({"topic": "math"}, custom) == {
+        **base, **custom, "topic": "math",
+    }

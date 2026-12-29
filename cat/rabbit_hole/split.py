@@ -9,6 +9,7 @@ from typing import Callable, List
 from langchain_core.documents import Document
 
 from cat.env import get_env_int
+from cat.page_metadata import page_number_from_metadata
 
 DEFAULT_SPLIT_MAX_TOKENS = 512
 
@@ -48,6 +49,53 @@ def _split_text(text: str, max_tokens: int, tokenizer: Callable[[str], int]) -> 
     return pieces
 
 
+def _source_chunk_spans(document: Document) -> List[tuple[int, int, int | None]] | None:
+    """Map each ``source_chunks`` element to its character span and 1-based page.
+
+    Returns ``None`` when ``source_chunks`` is absent, not a non-empty list, or
+    any element is not a dict with a string ``text`` that can be located
+    sequentially in ``document.page_content``. Empty element text yields a
+    zero-length span at the current cursor.
+    """
+    source_chunks = document.metadata.get("source_chunks")
+    if not isinstance(source_chunks, list) or not source_chunks:
+        return None
+
+    spans: List[tuple[int, int, int | None]] = []
+    cursor = 0
+    for element in source_chunks:
+        if not isinstance(element, dict):
+            return None
+        text = element.get("text")
+        if not isinstance(text, str):
+            return None
+        page = page_number_from_metadata(element.get("metadata") or {})
+        if not text:
+            spans.append((cursor, cursor, page))
+            continue
+        start = document.page_content.find(text, cursor)
+        if start == -1:
+            return None
+        end = start + len(text)
+        spans.append((start, end, page))
+        cursor = end
+    return spans
+
+
+def _piece_page_range(
+    spans: List[tuple[int, int, int | None]], start: int, end: int
+) -> tuple[int, int] | None:
+    """Return the ``(min, max)`` page of spans strictly overlapping ``[start, end)``."""
+    pages = [
+        page
+        for span_start, span_end, page in spans
+        if page is not None and span_start < end and span_end > start
+    ]
+    if not pages:
+        return None
+    return min(pages), max(pages)
+
+
 def split_oversized(
     documents: List[Document],
     max_tokens: int,
@@ -75,9 +123,14 @@ def split_oversized(
         if not isinstance(base_start, int) or base_start < 0:
             base_start = 0
 
+        spans = _source_chunk_spans(document)
         for offset, piece in _split_text(text, max_tokens, count):
             metadata = dict(document.metadata)
             metadata["start_index"] = base_start + offset
+            if spans is not None:
+                page_range = _piece_page_range(spans, offset, offset + len(piece))
+                if page_range is not None:
+                    metadata["page_start"], metadata["page_end"] = page_range
             result.append(Document(page_content=piece, metadata=metadata))
 
     for index, document in enumerate(result):

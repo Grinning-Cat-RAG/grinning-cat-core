@@ -21,6 +21,7 @@ from langchain_core.documents.base import Blob, Document
 
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.db.cruds.ingestions import IngestionStatus
+from cat.page_metadata import normalize_page_metadata, page_range_from_metadata
 from cat.rabbit_hole import chunks, engine
 from cat.rabbit_hole.batching import embed_batch_size, point_batch_size
 from cat.rabbit_hole.diagnosis import (
@@ -42,6 +43,7 @@ from cat.rabbit_hole.diagnosis import (
     is_chunk_point,
 )
 from cat.rabbit_hole.phases import (
+    CHUNK_METADATA,
     PHASE_EMBEDDING,
     PHASE_METADATA,
     PHASE_PARSING_CHUNKING,
@@ -1325,7 +1327,10 @@ class RabbitHole:
             content_type = mimetypes.guess_type(source.name)[0] or content_type
         await crud_ingestions.create_status(
             source.agent_id, source.chat_id, source.name, type_=source.type,
-            metadata={k: v for k, v in shared.items() if k not in PHASE_METADATA}, content_type=content_type,
+            metadata={
+                k: v for k, v in shared.items() if k not in PHASE_METADATA + CHUNK_METADATA
+            },
+            content_type=content_type,
         )
         return True
 
@@ -2266,9 +2271,9 @@ class RabbitHole:
     async def _prepare_documents(
         self, docs: List[Document], source: str, file_hash: str | None, metadata: Dict, chat_id: str | None,
     ) -> List[Document]:
-        """Add the metadata to the chunks (the custom ones, then source, when, hash and the chat) and pass them to the
-        ``before_rabbithole_stores_documents`` hook, once per ingestion of the source. ``when`` is the same for every
-        chunk of the ingestion."""
+        """Add the metadata to the chunks (the custom ones, then source, when, hash and the chat), normalize the page
+        metadata and pass them to the ``before_rabbithole_stores_documents`` hook, once per ingestion of the source.
+        ``when`` is the same for every chunk of the ingestion."""
         when = time.time()
         for doc in docs:
             # Drop the transient parser image payload, if any: images are embedded and
@@ -2282,6 +2287,7 @@ class RabbitHole:
                     | {"source": source, "when": when, "hash": file_hash}
                     | ({"chat_id": chat_id} if chat_id is not None else {})
             )
+            normalize_page_metadata(doc.metadata)
 
         # hook the docs before they are stored in the vector memory
         return await self.cat.plugin_manager.execute_hook(
@@ -2537,9 +2543,13 @@ class RabbitHole:
 
         # Merge metadata - since source is the same, we can safely combine
         merged_metadata = prev_doc.metadata.copy()
+        prev_range = page_range_from_metadata(prev_doc.metadata)
+        current_range = page_range_from_metadata(current_doc.metadata)
 
         # Add all metadata from current doc, handling conflicts intelligently
         for key, value in current_doc.metadata.items():
+            if key in ("page_start", "page_end", "source_chunks", "_merge_count"):
+                continue
             if key in merged_metadata and merged_metadata[key] != value:
                 # For numeric values (like page numbers), take the range or sum
                 if isinstance(merged_metadata[key], (int, float)) and isinstance(value, (int, float)):
@@ -2555,10 +2565,31 @@ class RabbitHole:
             else:
                 merged_metadata[key] = value
 
+        # Page range: min start / max end across the merged chunks
+        ranges = [page_range for page_range in (prev_range, current_range) if page_range is not None]
+        if ranges:
+            merged_metadata["page_start"] = min(start for start, _ in ranges)
+            merged_metadata["page_end"] = max(end for _, end in ranges)
+
+        # Union the source chunks in order (previous then current)
+        prev_chunks = prev_doc.metadata.get("source_chunks")
+        current_chunks = current_doc.metadata.get("source_chunks")
+        if isinstance(prev_chunks, list) or isinstance(current_chunks, list):
+            merged_metadata["source_chunks"] = [
+                *(prev_chunks if isinstance(prev_chunks, list) else []),
+                *(current_chunks if isinstance(current_chunks, list) else []),
+            ]
+
         # Add merge tracking
-        merge_count = merged_metadata.get("_merge_count", 1) + 1
-        merged_metadata["_merge_count"] = merge_count
+        prev_count = prev_doc.metadata.get("_merge_count", 1)
+        current_count = current_doc.metadata.get("_merge_count", 1)
+        if isinstance(prev_count, bool) or not isinstance(prev_count, int):
+            prev_count = 1
+        if isinstance(current_count, bool) or not isinstance(current_count, int):
+            current_count = 1
+        merged_metadata["_merge_count"] = prev_count + current_count
         merged_metadata["_is_merged"] = True
+        normalize_page_metadata(merged_metadata)
 
         return Document(page_content=merged_content, metadata=merged_metadata)
 

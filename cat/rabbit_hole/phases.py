@@ -133,6 +133,14 @@ PHASE_METADATA = ("source", "when", "hash", "chat_id")
 REUSE_ORIGIN_KEY_METADATA = "_reuse_origin_key"
 REUSE_ORIGIN_AT_METADATA = "_reuse_origin_at"
 
+#: The metadata of a chunk set by the phases themselves (not the custom metadata of the upload).
+CHUNK_METADATA = (
+    "page_start", "page_end", "page", "page_number", "slide", "source_chunks",
+    "chunk_index", "start_index", "_is_merged", "_merge_count", "has_formula",
+    "formula_count", "image", "image_file", "full_card", "is_catalogue_card",
+    "oversized_formula", "_reuse_origin_key", "_reuse_origin_at",
+)
+
 
 def reuse_origin_metadata(donor: "ReuseDonor") -> Dict[str, Any]:
     """The metadata to stamp on artifacts copied from ``donor`` (empty when it carries no origin)."""

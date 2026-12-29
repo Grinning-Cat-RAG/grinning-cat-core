@@ -2,6 +2,7 @@
 state, the deletion phase by phase, the lock of the source and its heartbeat."""
 import asyncio
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 from redis.exceptions import LockError
@@ -1323,3 +1324,89 @@ async def test_reindex_from_a_later_phase_forces_producing_phases_when_points_ar
     assert row["completed_phases"]["embedding"]["state"] == "complete"
     assert counts == {"parsing_chunking": 1, "embedding": 1}
     assert await points_of(cheshire_cat, "story.txt")
+
+
+class _AdoptHandler:
+    """In-memory vector handler for ``_adopt``: filters by metadata and pages with a numeric skip."""
+
+    def __init__(self, points):
+        self.points = list(points)
+
+    async def get_all_tenant_points(self, collection_name, limit=None, offset=None, metadata=None, with_vectors=True):
+        points = [
+            p for p in self.points
+            if all(((p.payload or {}).get("metadata") or {}).get(k) == v for k, v in (metadata or {}).items())
+        ]
+        if limit is None:
+            return list(points), None
+        skip = int(offset) if offset and str(offset).isdigit() else 0
+        page = points[skip:skip + limit]
+        next_offset = str(skip + len(page)) if skip + len(page) < len(points) else None
+        return page, next_offset
+
+
+class _AdoptFileManager:
+    def __init__(self, files=None):
+        self.files = dict(files or {})
+
+    def read_file(self, path, folder=None):
+        return self.files.get((folder, path))
+
+    def file_exists(self, path, folder=None):
+        return (folder, path) in self.files
+
+
+def _adopt_point(source, index, **metadata):
+    return SimpleNamespace(id=f"{index:032x}", payload={"metadata": {"source": source, **metadata}})
+
+
+@pytest.fixture
+def adopt_row_store(monkeypatch):
+    rows = {}
+
+    async def get_status(agent_id, chat_id, source):
+        row = rows.get((agent_id, chat_id, source))
+        return dict(row) if row is not None else None
+
+    async def create_status(agent_id, chat_id, source, *, type_, content_type=None, metadata=None, **kwargs):
+        row = {
+            "source": source, "chat_id": chat_id, "type": type_,
+            "content_type": content_type, "metadata": metadata or {},
+        }
+        rows[(agent_id, chat_id, source)] = row
+        return dict(row)
+
+    monkeypatch.setattr(crud_ingestions, "get_status", get_status)
+    monkeypatch.setattr(crud_ingestions, "create_status", create_status)
+    return rows
+
+
+async def test_adopt_excludes_chunk_level_metadata(adopt_row_store):
+    chunk_level = {
+        "page_start": 1, "page_end": 2, "page": 0, "page_number": 1, "slide": 1,
+        "source_chunks": [{"text": "x", "page_number": 1}], "chunk_index": 0, "start_index": 0,
+        "_is_merged": True, "_merge_count": 2, "has_formula": False, "formula_count": 0,
+        "image": False, "image_file": "legacy.pdf", "full_card": False, "is_catalogue_card": False,
+        "oversized_formula": False, "_reuse_origin_key": "key", "_reuse_origin_at": 123.0,
+    }
+    points = [
+        _adopt_point("mono.pdf", 0, author="alice", **chunk_level),
+        _adopt_point("multi.pdf", 1, author="alice", topic="math", **chunk_level),
+        _adopt_point("multi.pdf", 2, author="alice", topic="math", **chunk_level),
+    ]
+    handler = _AdoptHandler(points)
+    file_manager = _AdoptFileManager({
+        ("agent", "mono.pdf"): b"%PDF-1.4 mono",
+        ("agent", "multi.pdf"): b"%PDF-1.4 multi",
+    })
+    rabbit_hole = RabbitHole()
+    rabbit_hole.cat = SimpleNamespace(
+        agent_key="agent", vector_memory_handler=handler, file_manager=file_manager,
+    )
+    rabbit_hole.stray = None
+
+    assert await rabbit_hole._adopt(IngestionSource("agent", None, "mono.pdf"), require_points=True) is True
+    assert await rabbit_hole._adopt(IngestionSource("agent", None, "multi.pdf"), require_points=True) is True
+
+    assert adopt_row_store[("agent", None, "mono.pdf")]["metadata"] == {"author": "alice"}
+    assert adopt_row_store[("agent", None, "multi.pdf")]["metadata"] == {"author": "alice", "topic": "math"}

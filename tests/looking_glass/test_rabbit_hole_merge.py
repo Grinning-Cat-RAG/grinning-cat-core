@@ -60,3 +60,56 @@ def test_merging_never_crosses_slides_and_loses_nothing(spec):
         slides = {docs[i].metadata.get("slide") for i in ids}
         assert len(slides) == 1
         assert d.metadata.get("slide") == slides.pop()
+
+
+def test_merge_recomputes_page_range_and_unions_source_chunks():
+    prev = Document(
+        page_content="pagina due " * 10,
+        metadata={
+            "page_start": 2, "page_end": 2, "page": 1,
+            "source_chunks": [{"text": "pagina due", "page_number": 2}],
+            "_merge_count": 2,
+        },
+    )
+    current = Document(
+        page_content="breve",
+        metadata={
+            "page_start": 3, "page_end": 3, "page": 2,
+            "source_chunks": [{"text": "breve", "page_number": 3}],
+        },
+    )
+
+    [merged] = _merge([prev, current])
+
+    assert merged.page_content == ("pagina due " * 10).rstrip() + "\n\nbreve"
+    assert merged.metadata["page_start"] == 2
+    assert merged.metadata["page_end"] == 3
+    assert merged.metadata["source_chunks"] == [
+        {"text": "pagina due", "page_number": 2},
+        {"text": "breve", "page_number": 3},
+    ]
+    assert merged.metadata["_merge_count"] == 3
+    assert merged.metadata["_is_merged"] is True
+
+    # bool/non-int merge counts fall back to 1 each
+    rabbit_hole = RabbitHole.__new__(RabbitHole)
+    odd = rabbit_hole._create_merged_document(
+        Document(page_content="a", metadata={"_merge_count": True}),
+        Document(page_content="b", metadata={"_merge_count": "many"}),
+    )
+    assert odd.metadata["_merge_count"] == 2
+
+
+def test_merge_keeps_slide_guard():
+    docs = [
+        _doc("titolo slide uno " * 5, slide=1, page_start=1, page_end=1),
+        _doc("breve", slide=2, page_start=2, page_end=2),
+    ]
+    assert [d.metadata["slide"] for d in _merge(docs)] == [1, 2]
+
+    [merged] = _merge([
+        _doc("titolo slide uno " * 5, slide=1, page_start=1, page_end=1),
+        _doc("breve", slide=1, page_start=2, page_end=2),
+    ])
+    assert merged.metadata["slide"] == 1
+    assert (merged.metadata["page_start"], merged.metadata["page_end"]) == (1, 2)

@@ -66,7 +66,11 @@ def test_characterization_current_parser_contract(tmp_path):
     assert [doc.metadata["page"] for doc in page_docs] == [0, 1, 2]
     assert page_docs[0].page_content == "Page 1 alpha beta gamma\n"
     assert all(doc.page_content.endswith("\n") for doc in page_docs)
-    assert single.metadata == {k: v for k, v in page_docs[0].metadata.items() if k != "page"}
+    assert single.metadata == {
+        **{k: v for k, v in page_docs[0].metadata.items() if k != "page"},
+        "page_start": 1,
+        "page_end": len(page_docs),
+    }
 
     delimiter = "\n--PAGE BREAK--\n"
     [custom] = list(
@@ -91,8 +95,41 @@ def test_single_run_reconstructs_the_page_documents_exactly(tmp_path):
 
     assert [doc.metadata["page"] for doc in page_docs] == list(range(PAGES))
     assert "page" not in single.metadata
-    assert single.metadata == {k: v for k, v in page_docs[0].metadata.items() if k != "page"}
+    assert single.metadata == {
+        **{k: v for k, v in page_docs[0].metadata.items() if k != "page"},
+        "page_start": 1,
+        "page_end": len(page_docs),
+    }
     assert single.page_content == "\n\n".join(doc.page_content.strip() for doc in page_docs)
+
+
+def test_reconstruct_single_preserves_page_range():
+    options = PdfStreamingOptions(mode="single", pages_delimiter="\n\n")
+    page_docs = [
+        Document(page_content=f"page {index}", metadata={"page": index, "source": "doc.pdf"})
+        for index in range(3)
+    ]
+
+    [single] = reconstruct_pdf_documents(page_docs, options, {"source": "doc.pdf"})
+    assert single.metadata == {"source": "doc.pdf", "page_start": 1, "page_end": 3}
+
+    ranged = [
+        Document(page_content="a", metadata={"page": 0, "page_start": 2, "page_end": 5}),
+        Document(page_content="b", metadata={"page": 1}),
+    ]
+    [kept] = reconstruct_pdf_documents(ranged, options)
+    assert kept.metadata == {"page_start": 2, "page_end": 5}
+
+    invalid = [
+        Document(page_content="a", metadata={"page": 0, "page_start": 5, "page_end": 2}),
+        Document(page_content="b", metadata={"page": 1}),
+    ]
+    [fixed] = reconstruct_pdf_documents(invalid, options)
+    assert fixed.metadata == {"page_start": 1, "page_end": 2}
+
+    [empty] = reconstruct_pdf_documents([], options, {"source": "zero.pdf"})
+    assert empty.metadata == {"source": "zero.pdf"}
+    assert "page_start" not in empty.metadata and "page_end" not in empty.metadata
 
 
 def test_pages_delimiter_and_text_kwargs_are_reconstruction_exact(tmp_path):
