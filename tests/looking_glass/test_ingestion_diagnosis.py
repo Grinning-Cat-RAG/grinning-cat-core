@@ -8,6 +8,7 @@ import os
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import pymupdf
 import pytest
 
 from cat.db.cruds import ingestions as crud_ingestions
@@ -765,9 +766,23 @@ async def test_magic_mismatch_is_absent_for_an_unknown_extension():
     assert "parsing.magic_mismatch" not in _codes(diagnosis)
 
 
+def _pdf_bytes(*, user_pw="", owner_pw=""):
+    """A real one-page PDF generated in memory; encrypted only when a password is given."""
+    doc = pymupdf.open()
+    try:
+        doc.new_page().insert_text((72, 72), "hello")
+        if user_pw or owner_pw:
+            return doc.tobytes(
+                encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw=owner_pw, user_pw=user_pw,
+            )
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
 async def test_encrypted_pdf_is_reported(monkeypatch):
     source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.pdf")
-    data = b"%PDF-1.4\n/Encrypt 5 0 R\n"
+    data = _pdf_bytes(user_pw="user", owner_pw="owner")
     _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
     cat = _parsing_cat(
         [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,
@@ -778,9 +793,49 @@ async def test_encrypted_pdf_is_reported(monkeypatch):
     _assert_finding(diagnosis, "parsing.encrypted", "error")
 
 
+async def test_encrypted_is_absent_for_an_owner_password_only_pdf(monkeypatch):
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="problemi_circonferenza.pdf")
+    data = _pdf_bytes(owner_pw="owner", user_pw="")
+    assert b"/Encrypt" in data
+    _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,
+    )
+
+    diagnosis = await _diagnose(cat, source)
+
+    assert "parsing.encrypted" not in _codes(diagnosis)
+
+
 async def test_encrypted_is_absent_for_a_plain_pdf(monkeypatch):
     source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.pdf")
-    data = b"%PDF-1.4\nhello"
+    data = _pdf_bytes()
+    _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,
+    )
+
+    diagnosis = await _diagnose(cat, source)
+
+    assert "parsing.encrypted" not in _codes(diagnosis)
+
+
+async def test_encrypted_is_absent_for_non_pdf_bytes_containing_encrypt(monkeypatch):
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.pdf")
+    data = b"not a pdf but mentions /Encrypt in passing"
+    _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,
+    )
+
+    diagnosis = await _diagnose(cat, source)
+
+    assert "parsing.encrypted" not in _codes(diagnosis)
+
+
+async def test_encrypted_is_absent_for_a_malformed_pdf_containing_encrypt(monkeypatch):
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.pdf")
+    data = b"%PDF-1.4\n/Encrypt 5 0 R\n"
     _set_row(monkeypatch, {"type": "file", "content_type": "application/pdf"})
     cat = _parsing_cat(
         [_doc_for(_CLEAN_TEXT_A, data=data, source_name=source.name)], source=source, data=data,

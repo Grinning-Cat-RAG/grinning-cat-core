@@ -65,6 +65,7 @@ from cat.core_plugins.base_plugin.parsers import MimeTypeBasedParser
 from cat.core_plugins.base_plugin.parsers.pdf_streaming import (
     PDF_MIMETYPE,
     PdfStreamingOptions,
+    pdf_requires_password,
     reconstruct_pdf_documents,
     resolve_pdf_page_provider,
     stream_pdf_pages,
@@ -390,7 +391,6 @@ def _diagnose_source_integrity(
     if not source_bytes:
         return
     head = source_bytes[:4096]
-    tail = source_bytes[-4096:]
     extension = os.path.splitext(source.name)[1].lower()
     expected = _MAGIC_SIGNATURES.get(extension)
     if expected is not None and not head.startswith(expected):
@@ -398,11 +398,12 @@ def _diagnose_source_integrity(
             code="parsing.magic_mismatch", severity="warning",
             detail=f"The bytes of {source.name} do not match the {extension} signature",
         ))
-    if (head.startswith(b"%PDF") or extension == ".pdf") and (b"/Encrypt" in head or b"/Encrypt" in tail):
-        findings.append(Finding(
-            code="parsing.encrypted", severity="error",
-            detail=f"The PDF source {source.name} is encrypted",
-        ))
+    if (head.startswith(b"%PDF") or extension == ".pdf") and b"/Encrypt" in source_bytes:
+        if pdf_requires_password(source_bytes):
+            findings.append(Finding(
+                code="parsing.encrypted", severity="error",
+                detail=f"The PDF source {source.name} is encrypted",
+            ))
 
 
 def _diagnose_page_artifacts(

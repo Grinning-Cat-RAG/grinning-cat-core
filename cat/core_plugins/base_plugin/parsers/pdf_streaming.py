@@ -117,6 +117,25 @@ def resolve_pdf_page_provider(
     return handler
 
 
+def pdf_requires_password(data: bytes) -> bool:
+    """Whether the PDF bytes require a password to open (``needs_pass``).
+
+    Owner-password/permissions-only PDFs with an empty user password open without a
+    password and return False. Unreadable or malformed bytes are treated as not
+    password-protected.
+    """
+    try:
+        doc = pymupdf.open(stream=bytes(data), filetype="pdf")
+    except Exception:
+        return False
+    try:
+        return bool(doc.needs_pass)
+    except Exception:
+        return False
+    finally:
+        doc.close()
+
+
 def _open_pdf_source(
     pdf_source: bytes | str | os.PathLike[str], password: str | None
 ) -> pymupdf.Document:
