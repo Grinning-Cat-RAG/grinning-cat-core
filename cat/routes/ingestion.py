@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import copy
+import time
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, BackgroundTasks, Query
@@ -21,6 +22,12 @@ from cat.utils import is_url
 router = APIRouter(tags=["Ingestion"], prefix="/ingestion")
 
 
+class ProgressResponse(BaseModel):
+    done: int
+    total: int
+    percent: int
+
+
 class IngestionStatusResponse(BaseModel):
     source: str
     chat_id: str | None
@@ -38,6 +45,7 @@ class IngestionStatusResponse(BaseModel):
     warnings: List[Dict[str, Any]] = []
     warning_count: int = 0
     has_warnings: bool = False
+    progress: ProgressResponse | None = None
     created_at: float
     updated_at: float
 
@@ -99,12 +107,24 @@ async def get_ingestion_statuses(
         warnings = crud_ingestions.source_warnings(row)
         # A row may carry a legacy top-level ``warnings`` field: the response computes the aggregate from the diary, so
         # drop the stored one from the expansion to avoid passing ``warnings`` twice.
-        computed = {"warnings", "warning_count", "has_warnings"}
+        computed = {"warnings", "warning_count", "has_warnings", "progress"}
         payload = {
             k: v
             for k, v in row.items()
             if k in IngestionStatusResponse.model_fields and k not in computed
         }
+        progress = None
+        raw_progress = row.get("progress")
+        fresh = time.time() - float(row.get("updated_at") or 0) <= engine.lock_timeout_seconds()
+        if (
+            row.get("phase") == "parsing_chunking"
+            and row.get("status") in ("processing", "reindexing")
+            and isinstance(raw_progress, dict)
+            and fresh
+        ):
+            values = [raw_progress.get(k) for k in ("done", "total", "percent")]
+            if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+                progress = ProgressResponse(done=values[0], total=values[1], percent=values[2])
         response.append(
             IngestionStatusResponse(
                 **payload,
@@ -113,6 +133,7 @@ async def get_ingestion_statuses(
                 warnings=warnings,
                 warning_count=len(warnings),
                 has_warnings=bool(warnings),
+                progress=progress,
             )
         )
     return response

@@ -211,6 +211,11 @@ recorded in its **ingestion state**:
 - `embedding` computes the vectors of the chunks and replaces the points of the source in the vector memory;
 - plugins can add their own phases (the `rabbithole_ingestion_phases` hook), run after the phases they depend on.
 
+While `parsing_chunking` runs, `GET /ingestion/status` exposes a `progress` field (`{"done": ..., "total": ...,
+"percent": ...}`): `done` is the number of pages saved and `total` the number of pages of the PDF (or of the document
+converted to PDF), with `percent` capped at 99. The field is present only while the phase runs on a fresh in-flight
+row (`processing` or `reindexing`); it is `null` once the phase ends or errors, and for sources without page artifacts.
+
 ### Content-based dedup
 
 A phase that implements `reuse_key`/`copy` deduplicates identical content: the reuse key is built from the content

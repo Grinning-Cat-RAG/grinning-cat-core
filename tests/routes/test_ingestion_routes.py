@@ -1,4 +1,5 @@
 """The /ingestion endpoints and the maintenance API of the RabbitHole (reingest_source, rerun_agent)."""
+import time
 from io import BytesIO
 
 import pytest
@@ -515,3 +516,73 @@ async def test_the_state_of_a_file_not_kept_stays_while_its_points_are_stored(
     response = await secure_client.get("/ingestion/status", headers=secure_client_headers)
 
     assert [r["source"] for r in response.json()] == ["story.txt"]
+
+
+async def _seed_progress_row(cheshire_cat, source, **fields):
+    await crud_ingestions.create_status(cheshire_cat.agent_key, None, source, type_="file")
+    await crud_ingestions.update_status(cheshire_cat.agent_key, None, source, **fields)
+
+
+async def test_the_parsing_progress_is_exposed_while_the_phase_runs(
+    secure_client, secure_client_headers, cheshire_cat,
+):
+    progress = {"done": 12, "total": 120, "percent": 10}
+    await _seed_progress_row(
+        cheshire_cat, "p.txt", status="processing", phase="parsing_chunking", progress=progress,
+    )
+
+    response = await secure_client.get("/ingestion/status", headers=secure_client_headers)
+
+    assert response.status_code == 200
+    assert response.json()[0]["progress"] == progress
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"status": "processing", "phase": "embedding", "progress": {"done": 1, "total": 2, "percent": 50}},
+        {"status": "completed", "phase": "parsing_chunking"},
+        {"status": "error", "phase": "parsing_chunking"},
+    ],
+)
+async def test_the_progress_is_absent_outside_an_in_flight_parsing_phase(
+    secure_client, secure_client_headers, cheshire_cat, files, fields,
+):
+    files.write_file(b"x", "q.txt", cheshire_cat.agent_key)
+    await _seed_progress_row(cheshire_cat, "q.txt", **fields)
+
+    response = await secure_client.get("/ingestion/status", headers=secure_client_headers)
+
+    assert response.status_code == 200
+    assert response.json()[0]["progress"] is None
+
+
+async def test_the_progress_of_a_stale_row_is_not_exposed(
+    secure_client, secure_client_headers, cheshire_cat,
+):
+    await _seed_progress_row(
+        cheshire_cat, "stale.txt", status="processing", phase="parsing_chunking",
+        progress={"done": 1, "total": 2, "percent": 50},
+    )
+    from cat.db.database import get_async_db
+    key = crud_ingestions.format_key(cheshire_cat.agent_key, None, "stale.txt")
+    await get_async_db().json().set(key, "$.updated_at", time.time() - engine.lock_timeout_seconds() - 5)
+
+    response = await secure_client.get("/ingestion/status", headers=secure_client_headers)
+
+    assert response.status_code == 200
+    assert response.json()[0]["progress"] is None
+
+
+@pytest.mark.parametrize("progress", [{"done": "x"}, "bad"])
+async def test_a_malformed_progress_is_null_without_failing_the_status(
+    secure_client, secure_client_headers, cheshire_cat, progress,
+):
+    await _seed_progress_row(
+        cheshire_cat, "bad.txt", status="processing", phase="parsing_chunking", progress=progress,
+    )
+
+    response = await secure_client.get("/ingestion/status", headers=secure_client_headers)
+
+    assert response.status_code == 200
+    assert response.json()[0]["progress"] is None
