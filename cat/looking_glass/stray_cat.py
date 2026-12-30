@@ -14,6 +14,7 @@ from cat.looking_glass.models import (
     AgenticWorkflowTask,
     ChatResponse,
 )
+from cat.looking_glass.repetition import collapse_runaway_repetition
 from cat.mixins import BotMixin, NonCopyableMixin
 from cat.services.memory.messages import CatMessage, UserMessage
 from cat.services.memory.models import RecallSettings, VectorMemoryType
@@ -184,7 +185,13 @@ class StrayCat(BotMixin, NonCopyableMixin):
 
         # Run a totally custom reply (skips all the side effects of the framework)
         if fast_reply := await plugin_manager.execute_hook("fast_reply", None, caller=self):
-            return CatMessage(text=fast_reply)
+            collapsed_fast_reply = collapse_runaway_repetition(fast_reply)
+            if collapsed_fast_reply != fast_reply:
+                log.warning(
+                    f"Agent id: {self.agent_key}. Collapsed runaway repetition in fast_reply: "
+                    f"{len(fast_reply)} -> {len(collapsed_fast_reply)} chars"
+                )
+            return CatMessage(text=collapsed_fast_reply)
 
         # obtain prompt parts from plugins
         prompt_prefix = await plugin_manager.execute_hook("agent_prompt_prefix", prompts.MAIN_PROMPT, caller=self)
@@ -239,7 +246,16 @@ class StrayCat(BotMixin, NonCopyableMixin):
             error = agent_output.output
 
         # prepare a final cat message
-        final_output = CatMessage(text=agent_output.output, error=error)  # type: ignore[arg-type]
+        output = agent_output.output
+        if output is not None:
+            collapsed_output = collapse_runaway_repetition(output)
+            if collapsed_output != output:
+                log.warning(
+                    f"Agent id: {self.agent_key}. Collapsed runaway repetition in final output: "
+                    f"{len(output)} -> {len(collapsed_output)} chars"
+                )
+                output = collapsed_output
+        final_output = CatMessage(text=output, error=error)  # type: ignore[arg-type]
 
         # run a message through plugins
         final_output = utils.restore_original_model(

@@ -11,6 +11,12 @@ from langchain_core.outputs import LLMResult
 from pydantic import BaseModel
 
 from cat.env import get_env_bool
+from cat.log import log
+from cat.looking_glass.repetition import (
+    MAX_PERIOD,
+    get_max_repetition_chars,
+    is_runaway_tail,
+)
 from cat.services.notifier import NotifierService
 from cat.utils import colored_text
 
@@ -60,6 +66,9 @@ class WebSocketCallbackManager(AsyncCallbackHandler):
         # (streaming mode). on_llm_end uses this to skip extraction and avoid
         # sending the same content twice.
         self._thinking_streamed: bool = False
+        # ── runaway-repetition guard state ───────────────────────────────────
+        self._chat_tail: str = ""
+        self._chat_suppressed: bool = False
 
     # ── LLM lifecycle ────────────────────────────────────────────────────────
 
@@ -73,6 +82,8 @@ class WebSocketCallbackManager(AsyncCallbackHandler):
         self._in_thinking_block = False
         self._thinking_step = 0
         self._thinking_streamed = False
+        self._chat_tail = ""
+        self._chat_suppressed = False
 
         if get_env_bool("CAT_DEBUG"):
             lc_prompt = messages[0] if isinstance(messages, list) else messages
@@ -114,6 +125,27 @@ class WebSocketCallbackManager(AsyncCallbackHandler):
             return
 
         # 3 ── Regular chat token ─────────────────────────────────────────────
+        await self._forward_chat_token(token)
+
+    async def _forward_chat_token(self, token: str) -> None:
+        """Forward a chat token unless a runaway repetition has been detected.
+
+        The tail buffer is bounded to the repetition threshold plus the longest
+        detectable unit, so memory stays constant during long streams.
+        """
+        if self._chat_suppressed:
+            return
+        self._chat_tail += token
+        limit = get_max_repetition_chars() + MAX_PERIOD
+        if len(self._chat_tail) > limit:
+            self._chat_tail = self._chat_tail[-limit:]
+        if is_runaway_tail(self._chat_tail):
+            self._chat_suppressed = True
+            log.warning(
+                "Suppressed runaway repeated chat output after "
+                f"{len(self._chat_tail)} tail chars"
+            )
+            return
         await self.notifier.send_chat_token(token)
 
     async def _handle_think_tagged_token(self, token: str) -> None:
@@ -128,7 +160,7 @@ class WebSocketCallbackManager(AsyncCallbackHandler):
             self._thinking_step += 1
             pre, _, after_open = token.partition("<think>")
             if pre:
-                await self.notifier.send_chat_token(pre)
+                await self._forward_chat_token(pre)
             token = after_open  # continue processing the remainder
 
         # Closing tag encountered while inside a block
@@ -140,13 +172,13 @@ class WebSocketCallbackManager(AsyncCallbackHandler):
                 await self.notifier.send_llm_thinking(msg.model_dump_json())
                 self._thinking_streamed = True
             if remainder:
-                await self.notifier.send_chat_token(remainder)
+                await self._forward_chat_token(remainder)
             return
 
         if token:
             # Still inside a thinking block
             if not self._in_thinking_block:
-                await self.notifier.send_chat_token(token)
+                await self._forward_chat_token(token)
                 return
 
             msg = ThinkingMessage(content=token, step=self._thinking_step)
@@ -164,6 +196,8 @@ class WebSocketCallbackManager(AsyncCallbackHandler):
         * **Anthropic extended thinking** – ``message.additional_kwargs["thinking_blocks"]``
         * **OpenAI o-series reasoning** – ``message.additional_kwargs["reasoning_content"]``
         """
+        self._chat_tail = ""
+        self._chat_suppressed = False
         if not self._thinking_streamed:
             for gen_list in response.generations:
                 for gen in gen_list:

@@ -28,6 +28,7 @@ def get_supported_env_variables():
         "CAT_AUTH_MAX_REFRESH_PER_IP": "120",  # refresh calls per IP per window
         "CAT_HTTPS_PROXY_MODE": "false",
         "CAT_HISTORY_EXPIRATION": None,  # in minutes
+        "CAT_MAX_REPETITION_CHARS": "2000",  # collapse periodic runs at least this long
         "CAT_CRYPTO_KEY": None, # REQUIRED: no default, the app refuses to start without a strong secret
         "CAT_CRYPTO_SALT": None, # REQUIRED: no default, the app refuses to start without a strong secret
         "CAT_INGESTION_MAX_CONCURRENCY": "2",
