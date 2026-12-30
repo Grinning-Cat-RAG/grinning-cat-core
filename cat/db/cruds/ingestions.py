@@ -32,7 +32,7 @@ from redis.exceptions import ResponseError
 
 from cat.db import crud
 from cat.db.cruds import conversations as crud_conversations
-from cat.db.database import DEFAULT_AGENTS_KEY, DEFAULT_INGESTION_KEY, get_async_db
+from cat.db.database import DEFAULT_AGENTS_KEY, DEFAULT_INGESTION_KEY, get_async_db, get_sync_db
 from cat.log import log
 from cat.services.memory.models import VectorMemoryType
 
@@ -43,7 +43,7 @@ SOURCE_TYPES = ("file", "url")
 
 _UPDATABLE_FIELDS = {
     "status", "phase", "error", "owner", "deleted_phases", "content_type", "embedder_name",
-    "chunker_name",
+    "chunker_name", "progress",
 }
 #: The ids of the phases: lowercase letters, digits and underscores, starting with a letter.
 PHASE_ID = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -232,18 +232,75 @@ async def _write_paths(key: str, values: Dict[str, Any], deletions: Iterable[str
     return True
 
 
+def progress_payload(done: Any, total: Any) -> Dict | None:
+    """The ephemeral progress payload of the parsing phase: ``{done, total, percent}`` or ``None`` if invalid.
+
+    ``total`` must be a positive int and ``done`` an int (booleans excluded); ``done`` is clamped to ``[0, total]``
+    and ``percent`` is capped at 99 so a running phase never shows completion."""
+    if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
+        return None
+    if isinstance(done, bool) or not isinstance(done, int):
+        return None
+    clamped_done = max(0, min(done, total))
+    return {"done": clamped_done, "total": total, "percent": min(99, clamped_done * 100 // total)}
+
+
+def set_progress(agent_id: str, chat_id: str | None, source: str, payload: Dict | None) -> bool:
+    """Write or clear the ephemeral parsing progress of a row, synchronously (safe from a worker thread).
+
+    A dict writes ``$.progress``, ``None`` deletes it; False on any Redis error or missing row, never raises."""
+    key = format_key(agent_id, chat_id, source)
+    if payload is not None and not isinstance(payload, dict):
+        return False
+    try:
+        db = get_sync_db()
+        if not db.exists(key):
+            return False
+        if payload is None:
+            db.json().delete(key, "$.progress")
+        else:
+            db.json().set(key, "$.progress", payload)
+    except Exception:  # noqa: BLE001 - best effort: a progress failure must never break ingestion
+        return False
+    return True
+
+
 async def update_status(agent_id: str, chat_id: str | None, source: str, **fields: Any) -> bool:
     """Change some fields of the row (and its update time). False if the row does not exist: it is never created.
 
-    Fields: ``status`` (an ``IngestionStatus``), ``phase``, ``error``, ``owner``, ``deleted_phases``, ``content_type``.
+    Fields: ``status`` (an ``IngestionStatus``), ``phase``, ``error``, ``owner``, ``deleted_phases``, ``content_type``,
+    ``progress``. ``progress`` is ephemeral parsing progress (``{done, total, percent}``): ``progress=None`` deletes
+    ``$.progress``, and it is cleared automatically when ``phase`` becomes anything other than ``parsing_chunking``
+    or when ``status`` becomes ``processing``/``reindexing``/``completed``/``error``/``deleting`` without an explicit
+    ``progress``.
     """
     unknown = set(fields) - _UPDATABLE_FIELDS
     if unknown:
         raise ValueError(f"Fields not updatable: {sorted(unknown)}")
     if "status" in fields:
         fields["status"] = IngestionStatus(fields["status"]).value
+    explicit_progress = "progress" in fields
+    deletions: List[str] = []
+    clear_progress = False
+    if "phase" in fields and fields["phase"] != "parsing_chunking":
+        clear_progress = True
+    if (
+        "status" in fields
+        and fields["status"] in {
+            IngestionStatus.PROCESSING.value, IngestionStatus.REINDEXING.value,
+            IngestionStatus.COMPLETED.value, IngestionStatus.ERROR.value, IngestionStatus.DELETING.value,
+        }
+        and not explicit_progress
+    ):
+        clear_progress = True
+    if clear_progress:
+        fields.pop("progress", None)
+        deletions.append("$.progress")
+    elif fields.get("progress", {}) is None:
+        fields.pop("progress")
+        deletions.append("$.progress")
     values = {f"$.{name}": value for name, value in fields.items()}
-    return await _write_paths(format_key(agent_id, chat_id, source), values)
+    return await _write_paths(format_key(agent_id, chat_id, source), values, deletions=deletions)
 
 
 async def touch_status(agent_id: str, chat_id: str | None, source: str) -> bool:

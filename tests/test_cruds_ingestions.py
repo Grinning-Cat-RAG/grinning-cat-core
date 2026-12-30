@@ -786,3 +786,68 @@ async def test_reconcile_keeps_a_completed_file_when_the_storage_cannot_be_liste
 
     assert await crud_ingestions.reconcile_statuses("a1", ccat, KB) == []
     assert await crud_ingestions.get_status("a1", KB, "doc.pdf") is not None
+
+
+# --- ephemeral parsing progress --------------------------------------------------------------------------------
+
+def test_progress_payload_shapes_and_bounds():
+    assert crud_ingestions.progress_payload(0, 0) is None
+    assert crud_ingestions.progress_payload(1, 3) == {"done": 1, "total": 3, "percent": 33}
+    assert crud_ingestions.progress_payload(3, 3)["percent"] == 99
+    assert crud_ingestions.progress_payload(99, 3)["done"] == 3
+    assert crud_ingestions.progress_payload(-5, 3)["done"] == 0
+    for done, total in [
+        ("1", 3), (1, "3"), (True, 3), (1, True), (1.0, 3), (1, 3.0), (1, -3), (None, 3), (1, None),
+    ]:
+        assert crud_ingestions.progress_payload(done, total) is None
+
+
+async def test_set_progress_writes_and_clears_on_an_existing_row():
+    await _create(agent="p1", source="doc.pdf")
+    payload = {"done": 1, "total": 4, "percent": 25}
+
+    assert crud_ingestions.set_progress("p1", KB, "doc.pdf", payload)
+    assert (await crud_ingestions.get_status("p1", KB, "doc.pdf"))["progress"] == payload
+
+    assert crud_ingestions.set_progress("p1", KB, "doc.pdf", None)
+    assert "progress" not in await crud_ingestions.get_status("p1", KB, "doc.pdf")
+
+
+def test_set_progress_on_a_missing_row_returns_false_without_raising():
+    assert crud_ingestions.set_progress("missing-agent", KB, "missing.pdf", {"done": 1, "total": 2, "percent": 50}) is False
+    assert crud_ingestions.set_progress("missing-agent", KB, "missing.pdf", None) is False
+
+
+async def _seed_progress(agent, source):
+    await _create(agent=agent, source=source)
+    payload = {"done": 1, "total": 4, "percent": 25}
+    assert await crud_ingestions.update_status(agent, KB, source, progress=payload)
+    assert (await crud_ingestions.get_status(agent, KB, source))["progress"] == payload
+
+
+async def test_update_status_clears_progress_when_the_phase_changes():
+    await _seed_progress("p2", "doc.pdf")
+    assert await crud_ingestions.update_status("p2", KB, "doc.pdf", phase="embedding")
+    assert "progress" not in await crud_ingestions.get_status("p2", KB, "doc.pdf")
+
+
+async def test_update_status_clears_progress_on_terminal_and_restart_statuses():
+    for i, status in enumerate(("completed", "processing", "error", "reindexing", "deleting")):
+        agent = f"p3-{i}"
+        await _seed_progress(agent, "doc.pdf")
+        assert await crud_ingestions.update_status(agent, KB, "doc.pdf", status=status)
+        assert "progress" not in await crud_ingestions.get_status(agent, KB, "doc.pdf")
+
+
+async def test_update_status_progress_none_deletes_the_path():
+    await _seed_progress("p4", "doc.pdf")
+    assert await crud_ingestions.update_status("p4", KB, "doc.pdf", progress=None)
+    assert "progress" not in await crud_ingestions.get_status("p4", KB, "doc.pdf")
+
+
+async def test_update_status_phase_parsing_chunking_keeps_progress():
+    payload = {"done": 2, "total": 4, "percent": 50}
+    await _create(agent="p5", source="doc.pdf")
+    assert await crud_ingestions.update_status("p5", KB, "doc.pdf", phase="parsing_chunking", progress=payload)
+    assert await crud_ingestions.update_status("p5", KB, "doc.pdf", phase="parsing_chunking")
+    assert (await crud_ingestions.get_status("p5", KB, "doc.pdf"))["progress"] == payload
