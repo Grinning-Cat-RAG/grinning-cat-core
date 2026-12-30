@@ -11,10 +11,20 @@ core parser.
 page sink (e.g. ``chunks.ArtifactTransaction.write_page``), parses the same bytes with the provider
 and yields the per-page text Documents and image records one page at a time. It never reads the
 whole source again nor copies the full PDF per page.
+
+When PyMuPDF cannot extract a page (for example a broken annotation appearance reference),
+``stream_pdf_pages`` makes one repair attempt per source with the ``qpdf`` CLI on a temporary copy
+under the system temp directory, reopens the repaired bytes, verifies the page count is unchanged
+and retries the failing page and the remaining pages with the repaired document. The original
+source is never modified; if ``qpdf`` is unavailable or the repair fails, ``PdfParseError`` keeps
+the original page error and adds a concise repair error.
 """
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -32,6 +42,8 @@ if TYPE_CHECKING:
 PDF_MIMETYPE = "application/pdf"
 DEFAULT_PAGES_DELIMITER = "\n\n"
 _STORE_SHRINK_PERCENT = 100
+_QPDF_TIMEOUT_SECONDS = 60
+_QPDF_ERROR_LIMIT = 500
 
 
 class PdfParseError(ValueError):
@@ -171,6 +183,69 @@ def _one_page_pdf(source: pymupdf.Document, page_index: int) -> bytes:
         one_page.close()
 
 
+def _truncate_qpdf_output(output: bytes | str | None) -> str:
+    if isinstance(output, bytes):
+        text = output.decode("utf-8", errors="replace")
+    else:
+        text = output or ""
+    text = text.strip()
+    if len(text) <= _QPDF_ERROR_LIMIT:
+        return text
+    return f"{text[:_QPDF_ERROR_LIMIT]}...[truncated]"
+
+
+def _repair_pdf_with_qpdf(
+    pdf_source: bytes | str | os.PathLike[str], password: str | None
+) -> bytes:
+    """Repair a temporary copy of ``pdf_source`` with ``qpdf --replace-input`` and return its bytes.
+
+    The original source is never modified. The temporary directory is always removed. Raises
+    ``PdfParseError`` with a concise qpdf error when the binary is missing, times out or fails.
+    """
+    temp_dir = tempfile.TemporaryDirectory(prefix="cat-pdf-repair-")
+    try:
+        temp_path = os.path.join(temp_dir.name, "source.pdf")
+        if isinstance(pdf_source, (bytes, bytearray, memoryview)):
+            with open(temp_path, "wb") as handle:
+                handle.write(bytes(pdf_source))
+        else:
+            shutil.copyfile(os.fspath(pdf_source), temp_path)
+
+        command = ["qpdf"]
+        if password is not None:
+            command.append(f"--password={password}")
+        command.extend(["--replace-input", temp_path])
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                timeout=_QPDF_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except FileNotFoundError as e:
+            raise PdfParseError("qpdf is not available") from e
+        except subprocess.TimeoutExpired as e:
+            raise PdfParseError(
+                f"qpdf repair timed out after {_QPDF_TIMEOUT_SECONDS}s"
+            ) from e
+        except Exception as e:
+            raise PdfParseError(f"qpdf repair could not run: {e}") from e
+
+        if result.returncode != 0:
+            detail = _truncate_qpdf_output(result.stderr or result.stdout)
+            suffix = f": {detail}" if detail else ""
+            raise PdfParseError(
+                f"qpdf repair failed with exit code {result.returncode}{suffix}"
+            )
+        try:
+            with open(temp_path, "rb") as handle:
+                return handle.read()
+        except OSError as e:
+            raise PdfParseError(f"Cannot read repaired PDF: {e}") from e
+    finally:
+        temp_dir.cleanup()
+
+
 def _report_progress(
     on_progress: Callable[[int, int], None] | None, done: int, total: int
 ) -> None:
@@ -206,6 +281,12 @@ def stream_pdf_pages(
     written to ``page_sink`` and before it is parsed; no tick is emitted for a page whose
     ``write_page`` raised. Exceptions raised by the callback are caught and logged at debug so a
     failing callback never aborts parsing. Default ``None`` is behaviour-neutral.
+
+    If ``insert_pdf`` fails for a page, the source is repaired once with ``qpdf`` on a temporary
+    copy (never the original), the repaired bytes are reopened with PyMuPDF and their page count
+    must match the original. The failing page is retried and the repaired document is used for the
+    remaining pages. If ``qpdf`` is missing, fails, changes the page count or the retried page
+    still fails, ``PdfParseError`` includes the original page error and a concise repair error.
     """
     options = provider.pdf_streaming_options()
     source_doc = _open_pdf_source(pdf_source, options.password)
@@ -225,11 +306,55 @@ def stream_pdf_pages(
         _report_progress(on_progress, 0, page_count)
 
         interval = max(1, int(shrink_every))
+        repair_attempted = False
         for page_index in range(page_count):
             try:
                 page_pdf = _one_page_pdf(source_doc, page_index)
-            except Exception as e:
-                raise PdfParseError(f"Cannot extract PDF page {page_index + 1}: {e}") from e
+            except Exception as page_error:
+                if repair_attempted:
+                    raise PdfParseError(
+                        f"Cannot extract PDF page {page_index + 1}: {page_error} "
+                        "(qpdf repair already attempted)"
+                    ) from page_error
+                repair_attempted = True
+                if source_doc.needs_pass and options.password is None:
+                    raise PdfParseError(
+                        f"Cannot extract PDF page {page_index + 1}: {page_error}; "
+                        "qpdf repair skipped: encrypted PDF requires a password"
+                    ) from page_error
+                try:
+                    repaired_bytes = _repair_pdf_with_qpdf(pdf_source, options.password)
+                    repaired_doc = _open_pdf_source(repaired_bytes, options.password)
+                except PdfParseError as repair_error:
+                    raise PdfParseError(
+                        f"Cannot extract PDF page {page_index + 1}: {page_error}; "
+                        f"qpdf repair failed: {repair_error}"
+                    ) from page_error
+                try:
+                    repaired_page_count = repaired_doc.page_count
+                except Exception as repair_error:
+                    repaired_doc.close()
+                    raise PdfParseError(
+                        f"Cannot extract PDF page {page_index + 1}: {page_error}; "
+                        f"qpdf repair failed: cannot read repaired PDF page count: {repair_error}"
+                    ) from page_error
+                if repaired_page_count != page_count:
+                    repaired_doc.close()
+                    raise PdfParseError(
+                        f"Cannot extract PDF page {page_index + 1}: {page_error}; "
+                        f"qpdf repair failed: page count mismatch "
+                        f"(expected {page_count}, got {repaired_page_count})"
+                    ) from page_error
+                previous_doc = source_doc
+                source_doc = repaired_doc
+                previous_doc.close()
+                try:
+                    page_pdf = _one_page_pdf(source_doc, page_index)
+                except Exception as retry_error:
+                    raise PdfParseError(
+                        f"Cannot extract PDF page {page_index + 1}: {page_error}; "
+                        f"qpdf repair did not fix the page: {retry_error}"
+                    ) from page_error
             page_sink.write_page(page_index + 1, page_pdf)
             _report_progress(on_progress, page_index + 1, page_count)
             documents, images = provider.parse_pdf_page(page_pdf, page_index, dict(base_metadata))

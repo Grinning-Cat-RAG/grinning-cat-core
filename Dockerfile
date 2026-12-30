@@ -79,6 +79,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         libmagic1 \
         poppler-utils \
+        qpdf \
         tesseract-ocr \
         libgl1 \
         libreoffice-nogui \

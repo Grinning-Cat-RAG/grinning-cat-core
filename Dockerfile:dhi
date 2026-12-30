@@ -177,6 +177,7 @@ RUN apt-get update && \
         hostname \
         libmagic1 \
         poppler-utils \
+        qpdf \
         tesseract-ocr \
         libgl1 \
         media-types \
