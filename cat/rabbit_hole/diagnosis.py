@@ -53,6 +53,10 @@ DOCTOR_MARKUP_RATIO = _env_float("CAT_DOCTOR_MARKUP_RATIO", 0.02)
 DOCTOR_BOILERPLATE_RATIO = _env_float("CAT_DOCTOR_BOILERPLATE_RATIO", 0.6)
 #: The minimum token count of a chunk before it is flagged as too small.
 DOCTOR_MIN_CHUNK_TOKENS = _env_int("CAT_DOCTOR_MIN_CHUNK_TOKENS", 20)
+#: The minimum number of small chunks before the source is flagged as having too-small chunks.
+DOCTOR_CHUNK_TOO_SMALL_MIN_COUNT = _env_int("CAT_DOCTOR_CHUNK_TOO_SMALL_MIN_COUNT", 2)
+#: The minimum fraction of small chunks before the source is flagged as having too-small chunks.
+DOCTOR_CHUNK_TOO_SMALL_RATIO = _env_float("CAT_DOCTOR_CHUNK_TOO_SMALL_RATIO", 0.1)
 #: The 5-gram Jaccard similarity at or above which two chunks are near-duplicates.
 DOCTOR_NEAR_DUP_JACCARD = _env_float("CAT_DOCTOR_NEAR_DUP_JACCARD", 0.9)
 #: The maximum number of chunk pairs compared by the near-duplicate check.
@@ -61,8 +65,14 @@ DOCTOR_MAX_PAIRWISE = _env_int("CAT_DOCTOR_MAX_PAIRWISE", 2000)
 DOCTOR_OVERLAP_TOLERANCE = _env_float("CAT_DOCTOR_OVERLAP_TOLERANCE", 0.5)
 #: The minimum unique/total token ratio before the source is flagged as low lexical diversity.
 DOCTOR_LEXICAL_DIVERSITY_MIN = _env_float("CAT_DOCTOR_LEXICAL_DIVERSITY_MIN", 0.2)
+#: The token window size of the length-normalized lexical diversity check.
+DOCTOR_LEXICAL_DIVERSITY_WINDOW = _env_int("CAT_DOCTOR_LEXICAL_DIVERSITY_WINDOW", 200)
 #: The maximum non-letter/digit character ratio before the source is flagged as non-text.
 DOCTOR_NON_TEXT_RATIO_MAX = _env_float("CAT_DOCTOR_NON_TEXT_RATIO_MAX", 0.6)
+#: The minimum number of chunks before the chunk token distribution is checked.
+DOCTOR_CHUNK_DISTRIBUTION_MIN_CHUNKS = _env_int("CAT_DOCTOR_CHUNK_DISTRIBUTION_MIN_CHUNKS", 5)
+#: The maximum p95/p50 chunk token ratio before the distribution is flagged as skewed.
+DOCTOR_CHUNK_DISTRIBUTION_RATIO = _env_float("CAT_DOCTOR_CHUNK_DISTRIBUTION_RATIO", 2.0)
 #: The maximum fraction of chunk points that may share an identical vector hash.
 DOCTOR_DUP_VECTOR_RATIO = _env_float("CAT_DOCTOR_DUP_VECTOR_RATIO", 0.5)
 

@@ -26,8 +26,13 @@ from cat.rabbit_hole import chunks, engine
 from cat.rabbit_hole.batching import embed_batch_size, point_batch_size
 from cat.rabbit_hole.diagnosis import (
     DOCTOR_BOILERPLATE_RATIO,
+    DOCTOR_CHUNK_DISTRIBUTION_MIN_CHUNKS,
+    DOCTOR_CHUNK_DISTRIBUTION_RATIO,
+    DOCTOR_CHUNK_TOO_SMALL_MIN_COUNT,
+    DOCTOR_CHUNK_TOO_SMALL_RATIO,
     DOCTOR_DUP_VECTOR_RATIO,
     DOCTOR_LEXICAL_DIVERSITY_MIN,
+    DOCTOR_LEXICAL_DIVERSITY_WINDOW,
     DOCTOR_MARKUP_RATIO,
     DOCTOR_MAX_PAIRWISE,
     DOCTOR_MAX_POINTS,
@@ -337,8 +342,8 @@ _MAGIC_SIGNATURES: Dict[str, bytes] = {
 }
 #: Replacement characters and common UTF-8-decoded-as-Latin-1 mojibake sequences.
 _MOJIBAKE_RE = re.compile(r"\ufffd|Ã[\x80-\xbf]|â€[\x80-\xbf]?|Â[\x80-\xbf]|ðŸ[\x80-\xbf]")
-#: HTML/XML tags and character entities.
-_MARKUP_RE = re.compile(r"</?[A-Za-z][^>]*>|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9A-Fa-f]+);")
+#: HTML/XML tags and character entities (a tag never spans a newline or another tag).
+_MARKUP_RE = re.compile(r"</?[A-Za-z][^<>\n]*>|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9A-Fa-f]+);")
 #: Diary warnings that report truncation, a page/size limit or a timeout.
 _TRUNCATED_RE = re.compile(
     r"truncat|page[\s_-]*limit|size[\s_-]*limit|max[\s_-]*(?:pages?|size)|timeout|timed[\s_-]*out|time[\s_-]*limit",
@@ -348,7 +353,6 @@ _TRUNCATED_RE = re.compile(
 _FALLBACK_RE = re.compile(r"fallback", re.IGNORECASE)
 #: Sensitive patterns reported by code and count only, never the matched value.
 _SENSITIVE_PATTERNS = (
-    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
     re.compile(r"\bpassword\s*=\s*\S+", re.IGNORECASE),
@@ -382,12 +386,14 @@ def _diagnose_source_integrity(
     """Append the content-type, magic and encryption findings of the source to ``findings``."""
     content_type = row.get("content_type")
     if row.get("type") == "file":
-        normalized = (content_type or "").split(";")[0].strip().lower()
+        normalized = normalize_content_type(content_type)
         if not normalized or normalized == "application/octet-stream":
-            findings.append(Finding(
-                code="parsing.content_type_missing", severity="warning",
-                detail=f"The file source {source.name} has no usable content type ({content_type!r})",
-            ))
+            sniffed = _sniff_content_type(None, source_bytes) if source_bytes else None
+            if not sniffed:
+                findings.append(Finding(
+                    code="parsing.content_type_missing", severity="warning",
+                    detail=f"The file source {source.name} has no usable content type ({content_type!r})",
+                ))
     if not source_bytes:
         return
     head = source_bytes[:4096]
@@ -495,7 +501,8 @@ def _diagnose_text_integrity(
             ))
         markup = sum(len(match.group(0)) for match in _MARKUP_RE.finditer(joined))
         ratio = markup / total_chars
-        if ratio > DOCTOR_MARKUP_RATIO:
+        is_markdown = os.path.splitext(source.name)[1].lower() in (".md", ".markdown")
+        if not is_markdown and ratio > DOCTOR_MARKUP_RATIO:
             findings.append(Finding(
                 code="parsing.markup_residue", severity="warning",
                 detail=f"The source {source.name} has a markup residue ratio of {ratio:.4f}",
@@ -583,6 +590,18 @@ def _word_tokens(text: str) -> List[str]:
     return [token.lower() for token in _WORD_RE.findall(text)]
 
 
+def _windowed_lexical_diversity(tokens: List[str], window: int) -> float:
+    """The mean type-token ratio over non-overlapping token windows of ``window`` tokens."""
+    if not tokens:
+        return 0.0
+    size = max(1, window)
+    ratios = []
+    for index in range(0, len(tokens), size):
+        chunk = tokens[index:index + size]
+        ratios.append(len(set(chunk)) / len(chunk))
+    return sum(ratios) / len(ratios)
+
+
 def _shingles(text: str) -> set[tuple[str, ...]]:
     """The 5-gram token shingles of ``text`` (the whole token tuple when shorter than 5 tokens)."""
     tokens = _word_tokens(text)
@@ -647,7 +666,11 @@ def _diagnose_chunk_quality(
     pages = [_page_value(doc) for doc in docs]
 
     small = sum(1 for count in token_counts if count < DOCTOR_MIN_CHUNK_TOKENS)
-    if small:
+    if (
+        docs
+        and small >= DOCTOR_CHUNK_TOO_SMALL_MIN_COUNT
+        and small / len(docs) >= DOCTOR_CHUNK_TOO_SMALL_RATIO
+    ):
         findings.append(Finding(
             code="parsing.chunk_too_small", severity="warning",
             detail=(
@@ -759,30 +782,28 @@ def _diagnose_content_quality(
     """Append the content heuristics (lexical diversity, non-text ratio, distribution, sensitive patterns)."""
     texts = [str(doc.get("page_content") or "") for doc in docs]
 
-    total_tokens = 0
-    unique_tokens: set[str] = set()
+    tokens: List[str] = []
     total_chars = 0
     non_text_chars = 0
     sensitive = 0
     for text in texts:
-        tokens = _word_tokens(text)
-        total_tokens += len(tokens)
-        unique_tokens.update(tokens)
+        tokens.extend(_word_tokens(text))
         total_chars += len(text)
         non_text_chars += sum(1 for char in text if not char.isalnum())
         for pattern in _SENSITIVE_PATTERNS:
             sensitive += sum(1 for _ in pattern.finditer(text))
 
-    if total_tokens and len(unique_tokens) / total_tokens < DOCTOR_LEXICAL_DIVERSITY_MIN:
-        ratio = len(unique_tokens) / total_tokens
-        findings.append(Finding(
-            code="content.low_lexical_diversity", severity="warning",
-            detail=(
-                f"The source {source.name} has a lexical diversity of {ratio:.4f} "
-                f"(below {DOCTOR_LEXICAL_DIVERSITY_MIN})"
-            ),
-            count=len(unique_tokens), expected=total_tokens,
-        ))
+    if tokens:
+        diversity = _windowed_lexical_diversity(tokens, DOCTOR_LEXICAL_DIVERSITY_WINDOW)
+        if diversity < DOCTOR_LEXICAL_DIVERSITY_MIN:
+            findings.append(Finding(
+                code="content.low_lexical_diversity", severity="warning",
+                detail=(
+                    f"The source {source.name} has a lexical diversity of {diversity:.4f} "
+                    f"(below {DOCTOR_LEXICAL_DIVERSITY_MIN})"
+                ),
+                count=len(set(tokens)), expected=len(tokens),
+            ))
 
     if total_chars and non_text_chars / total_chars > DOCTOR_NON_TEXT_RATIO_MAX:
         ratio = non_text_chars / total_chars
@@ -796,10 +817,10 @@ def _diagnose_content_quality(
         ))
 
     token_counts = sorted(tokenizer(text) for text in texts)
-    if token_counts:
+    if token_counts and len(token_counts) >= DOCTOR_CHUNK_DISTRIBUTION_MIN_CHUNKS:
         p50 = _percentile(token_counts, 0.50)
         p95 = _percentile(token_counts, 0.95)
-        if p50 < 10 or p95 > 2 * p50:
+        if p50 < 10 or p95 > DOCTOR_CHUNK_DISTRIBUTION_RATIO * p50:
             findings.append(Finding(
                 code="content.chunk_distribution", severity="warning",
                 detail=(

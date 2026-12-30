@@ -720,10 +720,27 @@ async def test_io_error_is_absent_for_a_clean_source():
 @pytest.mark.parametrize("content_type", [None, "application/octet-stream"])
 async def test_content_type_missing_is_reported(monkeypatch, content_type):
     _set_row(monkeypatch, {"type": "file", "content_type": content_type})
+    data = b"\x00\x01\x02\xff\xfe"
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data), _doc_for(_CLEAN_TEXT_B, data=data)], data=data,
+    )
 
-    diagnosis = await _diagnose(_clean_fixture())
+    diagnosis = await _diagnose(cat)
 
     _assert_finding(diagnosis, "parsing.content_type_missing", "warning")
+
+
+@pytest.mark.parametrize("content_type", [None, "application/octet-stream"])
+async def test_content_type_missing_is_absent_when_magic_sniffs_a_type(monkeypatch, content_type):
+    _set_row(monkeypatch, {"type": "file", "content_type": content_type})
+    data = b"%PDF-1.4\nhello"
+    cat = _parsing_cat(
+        [_doc_for(_CLEAN_TEXT_A, data=data), _doc_for(_CLEAN_TEXT_B, data=data)], data=data,
+    )
+
+    diagnosis = await _diagnose(cat)
+
+    assert "parsing.content_type_missing" not in _codes(diagnosis)
 
 
 async def test_content_type_missing_is_absent_with_a_usable_content_type(monkeypatch):
@@ -878,15 +895,44 @@ async def test_encoding_damage_is_absent_for_clean_text():
 
 
 async def test_markup_residue_is_reported():
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.txt")
     text = "<div><p>hello</p></div>" * 5 + " " + _CLEAN_TEXT_A
+    cat = _parsing_cat([_doc_for(text, source_name=source.name)], source=source)
 
-    diagnosis = await _diagnose(_parsing_cat([_doc_for(text)]))
+    diagnosis = await _diagnose(cat, source)
 
     _assert_finding(diagnosis, "parsing.markup_residue", "warning")
 
 
 async def test_markup_residue_is_absent_for_plain_text():
-    diagnosis = await _diagnose(_clean_fixture())
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.txt")
+    cat = _parsing_cat([_doc_for(_CLEAN_TEXT_A, source_name=source.name)], source=source)
+
+    diagnosis = await _diagnose(cat, source)
+
+    assert "parsing.markup_residue" not in _codes(diagnosis)
+
+
+async def test_markup_residue_is_absent_for_math_and_code():
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.txt")
+    text = (
+        "The inequality <x2 + y2\n> z2 holds for all values.\n"
+        "The function returns <value.\n" + _CLEAN_TEXT_A
+    )
+    cat = _parsing_cat([_doc_for(text, source_name=source.name)], source=source)
+
+    diagnosis = await _diagnose(cat, source)
+
+    assert "parsing.markup_residue" not in _codes(diagnosis)
+
+
+@pytest.mark.parametrize("name", ["doc.md", "doc.markdown"])
+async def test_markup_residue_is_absent_for_markdown_sources(name):
+    source = IngestionSource(agent_id="agent1", chat_id=None, name=name)
+    text = "<div><p>hello</p></div>" * 5 + " " + _CLEAN_TEXT_A
+    cat = _parsing_cat([_doc_for(text, source_name=name)], source=source)
+
+    diagnosis = await _diagnose(cat, source)
 
     assert "parsing.markup_residue" not in _codes(diagnosis)
 
@@ -987,11 +1033,44 @@ async def test_parser_fallback_is_absent_for_an_unrelated_warning(monkeypatch):
 
 # --- chunk quality and content heuristics -----------------------------------------------------------------------
 
+def _small_chunk_docs():
+    return [
+        _doc_for("one two three"),
+        _doc_for("four five six"),
+        _doc_for(_CLEAN_TEXT_A),
+        _doc_for(_CLEAN_TEXT_B),
+        _doc_for(_CLEAN_TEXT_A.replace("alpha", "omega")),
+    ]
+
+
 async def test_chunk_too_small_is_reported():
-    diagnosis = await _diagnose(_parsing_cat([_doc_for("one two three")]))
+    diagnosis = await _diagnose(_parsing_cat(_small_chunk_docs()))
 
     finding = _assert_finding(diagnosis, "parsing.chunk_too_small", "warning")
-    assert (finding.count, finding.expected) == (1, 1)
+    assert (finding.count, finding.expected) == (2, 5)
+
+
+async def test_chunk_too_small_is_absent_for_a_single_tiny_chunk():
+    docs = [
+        _doc_for("one two three"),
+        _doc_for(_CLEAN_TEXT_A),
+        _doc_for(_CLEAN_TEXT_B),
+        _doc_for(_CLEAN_TEXT_A.replace("alpha", "omega")),
+        _doc_for(_CLEAN_TEXT_B.replace("acorn", "birch")),
+    ]
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    assert "parsing.chunk_too_small" not in _codes(diagnosis)
+
+
+async def test_chunk_too_small_is_absent_below_the_ratio():
+    docs = [_doc_for("one two three"), _doc_for("four five six")] + [
+        _doc_for(_CLEAN_TEXT_A if index % 2 == 0 else _CLEAN_TEXT_B)
+        for index in range(23)
+    ]
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    assert "parsing.chunk_too_small" not in _codes(diagnosis)
 
 
 async def test_chunk_too_small_is_absent_for_long_chunks():
@@ -1081,8 +1160,22 @@ async def test_low_lexical_diversity_is_reported():
     assert (finding.count, finding.expected) == (1, 100)
 
 
+async def test_low_lexical_diversity_is_reported_for_long_repetitive_text():
+    diagnosis = await _diagnose(_parsing_cat([_doc_for("word " * 1000)]))
+
+    _assert_finding(diagnosis, "content.low_lexical_diversity", "warning")
+
+
 async def test_low_lexical_diversity_is_absent_for_varied_text():
     diagnosis = await _diagnose(_clean_fixture())
+
+    assert "content.low_lexical_diversity" not in _codes(diagnosis)
+
+
+async def test_low_lexical_diversity_is_absent_for_a_long_varied_document():
+    vocabulary = [f"word{index}" for index in range(1000)]
+    text = " ".join(vocabulary[index % len(vocabulary)] for index in range(20_000))
+    diagnosis = await _diagnose(_parsing_cat([_doc_for(text)]))
 
     assert "content.low_lexical_diversity" not in _codes(diagnosis)
 
@@ -1100,8 +1193,8 @@ async def test_non_text_ratio_is_absent_for_normal_text():
 
 
 @pytest.mark.parametrize("texts", [
-    ["one two three four five", "one two three four five"],
-    [" ".join(f"w{i}" for i in range(10)), " ".join(f"w{i}" for i in range(100))],
+    ["one two three four five"] * 5,
+    [" ".join(f"w{i}" for i in range(10))] * 4 + [" ".join(f"w{i}" for i in range(100))],
 ])
 async def test_chunk_distribution_is_reported(texts):
     docs = [_doc_for(text) for text in texts]
@@ -1111,14 +1204,26 @@ async def test_chunk_distribution_is_reported(texts):
     _assert_finding(diagnosis, "content.chunk_distribution", "warning")
 
 
+@pytest.mark.parametrize("texts", [
+    ["one two three four five", "one two three four five"],
+    [" ".join(f"w{i}" for i in range(10))] * 3 + [" ".join(f"w{i}" for i in range(100))],
+])
+async def test_chunk_distribution_is_absent_for_small_documents(texts):
+    docs = [_doc_for(text) for text in texts]
+
+    diagnosis = await _diagnose(_parsing_cat(docs))
+
+    assert "content.chunk_distribution" not in _codes(diagnosis)
+
+
 async def test_chunk_distribution_is_absent_for_uniform_chunks():
-    diagnosis = await _diagnose(_clean_fixture())
+    docs = [_doc_for(_CLEAN_TEXT_A), _doc_for(_CLEAN_TEXT_B)] * 2 + [_doc_for(_CLEAN_TEXT_A)]
+    diagnosis = await _diagnose(_parsing_cat(docs))
 
     assert "content.chunk_distribution" not in _codes(diagnosis)
 
 
 @pytest.mark.parametrize("text, secret", [
-    ("contact secret@example.com now", "secret@example.com"),
     ("-----BEGIN RSA PRIVATE KEY-----", "BEGIN RSA PRIVATE KEY"),
     ("AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
     ("password=hunter2", "hunter2"),
@@ -1129,6 +1234,16 @@ async def test_sensitive_pattern_is_reported_without_the_value(text, secret):
     finding = _assert_finding(diagnosis, "content.sensitive_pattern", "warning")
     assert finding.count >= 1
     assert secret not in finding.detail
+
+
+@pytest.mark.parametrize("text", [
+    "contact someone@example.org now",
+    "logo@2x.png",
+])
+async def test_sensitive_pattern_is_absent_for_emails(text):
+    diagnosis = await _diagnose(_parsing_cat([_doc_for(text)]))
+
+    assert "content.sensitive_pattern" not in _codes(diagnosis)
 
 
 async def test_sensitive_pattern_is_absent_for_clean_text():
@@ -1166,11 +1281,16 @@ _THRESHOLD_ENV = [
     ("CAT_DOCTOR_MARKUP_RATIO", "DOCTOR_MARKUP_RATIO", "0.5", 0.5),
     ("CAT_DOCTOR_BOILERPLATE_RATIO", "DOCTOR_BOILERPLATE_RATIO", "0.5", 0.5),
     ("CAT_DOCTOR_MIN_CHUNK_TOKENS", "DOCTOR_MIN_CHUNK_TOKENS", "5", 5),
+    ("CAT_DOCTOR_CHUNK_TOO_SMALL_MIN_COUNT", "DOCTOR_CHUNK_TOO_SMALL_MIN_COUNT", "3", 3),
+    ("CAT_DOCTOR_CHUNK_TOO_SMALL_RATIO", "DOCTOR_CHUNK_TOO_SMALL_RATIO", "0.25", 0.25),
     ("CAT_DOCTOR_NEAR_DUP_JACCARD", "DOCTOR_NEAR_DUP_JACCARD", "0.5", 0.5),
     ("CAT_DOCTOR_MAX_PAIRWISE", "DOCTOR_MAX_PAIRWISE", "10", 10),
     ("CAT_DOCTOR_OVERLAP_TOLERANCE", "DOCTOR_OVERLAP_TOLERANCE", "0.25", 0.25),
     ("CAT_DOCTOR_LEXICAL_DIVERSITY_MIN", "DOCTOR_LEXICAL_DIVERSITY_MIN", "0.5", 0.5),
+    ("CAT_DOCTOR_LEXICAL_DIVERSITY_WINDOW", "DOCTOR_LEXICAL_DIVERSITY_WINDOW", "100", 100),
     ("CAT_DOCTOR_NON_TEXT_RATIO_MAX", "DOCTOR_NON_TEXT_RATIO_MAX", "0.5", 0.5),
+    ("CAT_DOCTOR_CHUNK_DISTRIBUTION_MIN_CHUNKS", "DOCTOR_CHUNK_DISTRIBUTION_MIN_CHUNKS", "3", 3),
+    ("CAT_DOCTOR_CHUNK_DISTRIBUTION_RATIO", "DOCTOR_CHUNK_DISTRIBUTION_RATIO", "3.0", 3.0),
     ("CAT_DOCTOR_DUP_VECTOR_RATIO", "DOCTOR_DUP_VECTOR_RATIO", "0.75", 0.75),
 ]
 
@@ -1200,10 +1320,14 @@ async def test_mojibake_ratio_env_override_suppresses_encoding_damage(monkeypatc
 
 
 async def test_markup_ratio_env_override_suppresses_markup_residue(monkeypatch):
-    cat = _parsing_cat([_doc_for("<div><p>hello</p></div>" * 5 + " " + _CLEAN_TEXT_A)])
+    source = IngestionSource(agent_id="agent1", chat_id=None, name="doc.txt")
+    cat = _parsing_cat(
+        [_doc_for("<div><p>hello</p></div>" * 5 + " " + _CLEAN_TEXT_A, source_name=source.name)],
+        source=source,
+    )
 
     with _env_thresholds(monkeypatch, CAT_DOCTOR_MARKUP_RATIO=1.0):
-        diagnosis = await _diagnose(cat)
+        diagnosis = await _diagnose(cat, source)
 
     assert "parsing.markup_residue" not in _codes(diagnosis)
 
@@ -1222,7 +1346,7 @@ async def test_boilerplate_ratio_env_override_suppresses_boilerplate(monkeypatch
 
 
 async def test_min_chunk_tokens_env_override_suppresses_chunk_too_small(monkeypatch):
-    cat = _parsing_cat([_doc_for("one two three")])
+    cat = _parsing_cat(_small_chunk_docs())
 
     with _env_thresholds(monkeypatch, CAT_DOCTOR_MIN_CHUNK_TOKENS=1):
         diagnosis = await _diagnose(cat)
@@ -1256,6 +1380,63 @@ async def test_lexical_diversity_min_env_override_suppresses_low_diversity(monke
         diagnosis = await _diagnose(cat)
 
     assert "content.low_lexical_diversity" not in _codes(diagnosis)
+
+
+async def test_lexical_diversity_window_env_override_changes_the_ratio(monkeypatch):
+    cat = _parsing_cat([_doc_for("word " * 100)])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_LEXICAL_DIVERSITY_WINDOW=1):
+        diagnosis = await _diagnose(cat)
+
+    assert "content.low_lexical_diversity" not in _codes(diagnosis)
+
+
+async def test_chunk_distribution_min_chunks_env_override_flags_small_documents(monkeypatch):
+    cat = _parsing_cat([_doc_for("one two three four five"), _doc_for("one two three four five")])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_CHUNK_DISTRIBUTION_MIN_CHUNKS=2):
+        diagnosis = await _diagnose(cat)
+
+    _assert_finding(diagnosis, "content.chunk_distribution", "warning")
+
+
+async def test_chunk_distribution_ratio_env_override_suppresses_skew(monkeypatch):
+    texts = [" ".join(f"w{i}" for i in range(10))] * 4 + [" ".join(f"w{i}" for i in range(100))]
+    cat = _parsing_cat([_doc_for(text) for text in texts])
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_CHUNK_DISTRIBUTION_RATIO=100.0):
+        diagnosis = await _diagnose(cat)
+
+    assert "content.chunk_distribution" not in _codes(diagnosis)
+
+
+async def test_chunk_too_small_min_count_env_override_flags_a_single_tiny_chunk(monkeypatch):
+    docs = [
+        _doc_for("one two three"),
+        _doc_for(_CLEAN_TEXT_A),
+        _doc_for(_CLEAN_TEXT_B),
+        _doc_for(_CLEAN_TEXT_A.replace("alpha", "omega")),
+        _doc_for(_CLEAN_TEXT_B.replace("acorn", "birch")),
+    ]
+    cat = _parsing_cat(docs)
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_CHUNK_TOO_SMALL_MIN_COUNT=1):
+        diagnosis = await _diagnose(cat)
+
+    _assert_finding(diagnosis, "parsing.chunk_too_small", "warning")
+
+
+async def test_chunk_too_small_ratio_env_override_flags_below_default_ratio(monkeypatch):
+    docs = [_doc_for("one two three"), _doc_for("four five six")] + [
+        _doc_for(_CLEAN_TEXT_A if index % 2 == 0 else _CLEAN_TEXT_B)
+        for index in range(23)
+    ]
+    cat = _parsing_cat(docs)
+
+    with _env_thresholds(monkeypatch, CAT_DOCTOR_CHUNK_TOO_SMALL_RATIO=0.05):
+        diagnosis = await _diagnose(cat)
+
+    _assert_finding(diagnosis, "parsing.chunk_too_small", "warning")
 
 
 async def test_non_text_ratio_max_env_override_suppresses_non_text_ratio(monkeypatch):
