@@ -15,7 +15,7 @@ whole source again nor copies the full PDF per page.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -152,6 +152,17 @@ def _one_page_pdf(source: pymupdf.Document, page_index: int) -> bytes:
         one_page.close()
 
 
+def _report_progress(
+    on_progress: Callable[[int, int], None] | None, done: int, total: int
+) -> None:
+    if on_progress is None:
+        return
+    try:
+        on_progress(done, total)
+    except Exception as e:
+        log.debug(f"PDF page progress callback failed: {e}")
+
+
 def stream_pdf_pages(
     pdf_source: bytes | str | os.PathLike[str],
     provider: PdfPageProvider,
@@ -159,6 +170,7 @@ def stream_pdf_pages(
     *,
     metadata: Mapping[str, Any] | None = None,
     shrink_every: int = 1,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Iterator[PdfPageOutput]:
     """Stream a PDF page by page, staging one-page PDFs and yielding per-page parser results.
 
@@ -169,6 +181,12 @@ def stream_pdf_pages(
     ``shrink_every`` pages (every page by default) and after the last page. Zero-page PDFs yield
     nothing; corrupt PDFs raise ``PdfParseError`` without staging anything after the failed page
     (the sink owns atomicity).
+
+    ``on_progress`` is an optional keyword-only callback invoked with ``(0, page_count)`` right
+    after the page count is read and with ``(page_index + 1, page_count)`` after each page is
+    written to ``page_sink`` and before it is parsed; no tick is emitted for a page whose
+    ``write_page`` raised. Exceptions raised by the callback are caught and logged at debug so a
+    failing callback never aborts parsing. Default ``None`` is behaviour-neutral.
     """
     options = provider.pdf_streaming_options()
     source_doc = _open_pdf_source(pdf_source, options.password)
@@ -185,6 +203,7 @@ def stream_pdf_pages(
             page_count = source_doc.page_count
         except Exception as e:
             raise PdfParseError(f"Cannot read the PDF page count: {e}") from e
+        _report_progress(on_progress, 0, page_count)
 
         interval = max(1, int(shrink_every))
         for page_index in range(page_count):
@@ -193,6 +212,7 @@ def stream_pdf_pages(
             except Exception as e:
                 raise PdfParseError(f"Cannot extract PDF page {page_index + 1}: {e}") from e
             page_sink.write_page(page_index + 1, page_pdf)
+            _report_progress(on_progress, page_index + 1, page_count)
             documents, images = provider.parse_pdf_page(page_pdf, page_index, dict(base_metadata))
             if (page_index + 1) % interval == 0 or page_index + 1 == page_count:
                 pymupdf.TOOLS.store_shrink(_STORE_SHRINK_PERCENT)

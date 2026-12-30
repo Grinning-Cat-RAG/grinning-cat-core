@@ -599,6 +599,96 @@ def test_stream_corrupt_pdf_raises_parse_error_and_touches_no_final_artifacts(tm
         assert not rabbit.exists() or list(rabbit.iterdir()) == []
 
 
+def test_stream_progress_callback_events_for_three_page_pdf(tmp_path):
+    data = _pdf_bytes(tmp_path, pages=3)
+    sink = _RecordingSink()
+    events: list[tuple[int, int]] = []
+    results = list(
+        stream_pdf_pages(
+            data,
+            PyMuPDFParser(mode="page"),
+            sink,
+            metadata={"source": "multi.pdf"},
+            on_progress=lambda done, total: events.append((done, total)),
+        )
+    )
+    assert events == [(0, 3), (1, 3), (2, 3), (3, 3)]
+    assert [result.page for result in results] == [1, 2, 3]
+    assert [page for page, _ in sink.writes] == [1, 2, 3]
+
+
+def test_stream_progress_callback_events_for_zero_page_pdf():
+    data = _zero_page_pdf_bytes()
+    sink = _RecordingSink()
+    events: list[tuple[int, int]] = []
+    results = list(
+        stream_pdf_pages(
+            data,
+            PyMuPDFParser(),
+            sink,
+            metadata={"source": "zero.pdf"},
+            on_progress=lambda done, total: events.append((done, total)),
+        )
+    )
+    assert events == [(0, 0)]
+    assert results == []
+    assert sink.writes == []
+
+
+def test_stream_progress_none_is_behaviour_neutral(tmp_path):
+    data = _pdf_bytes(tmp_path, pages=3)
+    explicit_sink = _RecordingSink()
+    default_sink = _RecordingSink()
+    explicit = list(
+        stream_pdf_pages(
+            data,
+            PyMuPDFParser(mode="page"),
+            explicit_sink,
+            metadata={"source": "multi.pdf"},
+            on_progress=None,
+        )
+    )
+    default = list(
+        stream_pdf_pages(
+            data, PyMuPDFParser(mode="page"), default_sink, metadata={"source": "multi.pdf"}
+        )
+    )
+    assert [(r.page, [d.page_content for d in r.documents], r.images) for r in explicit] == [
+        (r.page, [d.page_content for d in r.documents], r.images) for r in default
+    ]
+    assert [page for page, _ in explicit_sink.writes] == [page for page, _ in default_sink.writes]
+
+
+def test_stream_progress_raising_callback_still_yields_all_pages(tmp_path, caplog):
+    data = _pdf_bytes(tmp_path, pages=3)
+    baseline_sink = _RecordingSink()
+    baseline = list(
+        stream_pdf_pages(
+            data, PyMuPDFParser(mode="page"), baseline_sink, metadata={"source": "multi.pdf"}
+        )
+    )
+    sink = _RecordingSink()
+    results = list(
+        stream_pdf_pages(
+            data,
+            PyMuPDFParser(mode="page"),
+            sink,
+            metadata={"source": "multi.pdf"},
+            on_progress=lambda *_: 1 / 0,
+        )
+    )
+    assert [result.page for result in results] == [1, 2, 3]
+    assert [result.page for result in results] == [result.page for result in baseline]
+    assert [
+        ([d.page_content for d in result.documents], [d.metadata for d in result.documents])
+        for result in results
+    ] == [
+        ([d.page_content for d in result.documents], [d.metadata for d in result.documents])
+        for result in baseline
+    ]
+    assert [page for page, _ in sink.writes] == [page for page, _ in baseline_sink.writes] == [1, 2, 3]
+
+
 def test_stream_pages_into_artifact_transaction_and_abort_on_page_failure(tmp_path):
     files = LocalFileManager()
     files._root_dir = str(tmp_path)
