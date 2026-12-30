@@ -424,6 +424,7 @@ class ArtifactTransaction:
 
     def __init__(
         self, file_manager, agent_id: str, chat_id: str | None, source: str, *, page_artifacts: bool = True,
+        on_progress=None,
     ):
         self._file_manager = file_manager
         self._agent_id = agent_id
@@ -431,6 +432,7 @@ class ArtifactTransaction:
         self._source = source
         self._folder = owner_folder(agent_id, chat_id)
         self._page_artifacts = page_artifacts
+        self.on_progress = on_progress
         self._state = "open"
         self._pages: set[int] = set()
         self._images: set[int] = set()

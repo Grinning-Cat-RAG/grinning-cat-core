@@ -22,6 +22,7 @@ from cat.core_plugins.base_plugin.parsers.pdf_parser import PyMuPDFParser
 from cat.core_plugins.base_plugin.parsers.pdf_streaming import PdfParseError, PdfStreamingOptions
 from cat.db.cruds import ingestions as crud_ingestions
 from cat.rabbit_hole import RabbitHole, chunks, engine
+from cat.rabbit_hole import core as rabbit_hole_core
 from cat.rabbit_hole import phases as phases_module
 from cat.rabbit_hole.phases import (
     IngestionSource,
@@ -1055,3 +1056,114 @@ async def test_parsing_chunking_persists_sniffed_pdf_content_type(tmp_path, monk
     assert result.status == "done"
     assert updates == [("agent", None, source.name, {"content_type": "application/pdf"})]
     assert chunks.read_page_count(files, "agent", None, source.name) == 1
+
+
+# --- parsing page progress reporting ------------------------------------------------------------------------------
+
+
+async def test_parsing_chunking_process_reports_page_progress_payloads(tmp_path, monkeypatch):
+    files = _files(tmp_path)
+    pdf_bytes = _pdf_bytes(tmp_path, pages=3)
+    cat = FakeCat(files, handlers={"application/pdf": PyMuPDFParser()})
+    rabbit_hole = _rabbit_hole(cat)
+    source = IngestionSource("agent", None, "doc.pdf")
+    rabbit_hole._pending = (source.name, pdf_bytes)
+    _patch_status(monkeypatch, "application/pdf")
+    calls = []
+
+    def record_set_progress(agent_id, chat_id, name, payload):
+        calls.append(payload)
+        return True
+
+    monkeypatch.setattr(crud_ingestions, "set_progress", record_set_progress)
+
+    result = await ParsingChunkingPhase(rabbit_hole).process(source, cat)
+
+    assert result.status == "done"
+    assert calls == [
+        {"done": 0, "total": 3, "percent": 0},
+        {"done": 1, "total": 3, "percent": 33},
+        {"done": 2, "total": 3, "percent": 66},
+        {"done": 3, "total": 3, "percent": 99},
+    ]
+
+
+def test_page_progress_reporter_writes_once_per_percent(monkeypatch):
+    calls = []
+
+    def record_set_progress(agent_id, chat_id, name, payload):
+        calls.append(payload)
+        return True
+
+    monkeypatch.setattr(crud_ingestions, "set_progress", record_set_progress)
+    reporter = rabbit_hole_core._page_progress_reporter(IngestionSource("agent", None, "doc.pdf"))
+
+    reporter(0, 0)
+    reporter(1, 3)
+    reporter(1, 3)
+    reporter(2, 3)
+    reporter(2, 3)
+
+    assert calls == [
+        {"done": 1, "total": 3, "percent": 33},
+        {"done": 2, "total": 3, "percent": 66},
+    ]
+
+
+async def test_parsing_chunking_copy_and_non_page_source_do_not_report_progress(tmp_path, monkeypatch):
+    files = _files(tmp_path)
+    cat = FakeCat(files)
+    rabbit_hole = _rabbit_hole(cat)
+    phase = ParsingChunkingPhase(rabbit_hole)
+    data = b"the same pdf bytes " * 20
+    file_hash = hashlib.sha256(data).hexdigest()
+    source = IngestionSource("agent", None, "copy.pdf")
+    chunks.write_source_bytes(files, "agent", None, "copy.pdf", data)
+    _commit_artifacts(
+        files, "donor.pdf", pages=[(1, b"%PDF-page1")],
+        docs=[Document(page_content=LONG_TEXT, metadata={"source": "donor.pdf", "hash": file_hash})],
+    )
+    calls = []
+
+    def record_set_progress(*args):
+        calls.append(args)
+        return True
+
+    monkeypatch.setattr(crud_ingestions, "set_progress", record_set_progress)
+    _patch_status(monkeypatch, "application/pdf")
+
+    result = await phase.copy(ReuseDonor("agent", None, "donor.pdf"), source, cat)
+
+    assert result is not None and result.status == "done"
+    assert calls == []
+
+    json_cat = FakeCat(
+        files,
+        handlers={"application/json": FakeParser([Document(page_content=LONG_TEXT)])},
+    )
+    json_rabbit_hole = _rabbit_hole(json_cat)
+    json_source = IngestionSource("agent", None, "data.json")
+    json_rabbit_hole._pending = (json_source.name, b'{"hello": "world"}')
+    _patch_status(monkeypatch, "application/json")
+
+    result = await json_rabbit_hole._parsing_chunking(json_source)
+
+    assert result.status == "done"
+    assert calls == []
+
+
+async def test_stage_pdf_artifacts_forwards_transaction_progress_callback(tmp_path):
+    files = _files(tmp_path)
+    pdf_path = tmp_path / "one.pdf"
+    pdf_path.write_bytes(_pdf_bytes(tmp_path, pages=1))
+    cat = FakeCat(files)
+    rabbit_hole = _rabbit_hole(cat)
+    events = []
+    tx = chunks.ArtifactTransaction(
+        files, "agent", None, "image.png",
+        on_progress=lambda done, total: events.append((done, total)),
+    )
+
+    await rabbit_hole._stage_pdf_artifacts(pdf_path, "image.png", tx)
+
+    assert events == [(0, 1), (1, 1)]

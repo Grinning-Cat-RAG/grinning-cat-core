@@ -239,6 +239,26 @@ def _apply_slide_metadata(documents: List[Document]) -> None:
             metadata["slide"] = slide
 
 
+def _page_progress_reporter(source: IngestionSource) -> Callable[[int, int], None]:
+    """Build the ``on_progress`` callback writing the ephemeral parsing progress of ``source``.
+
+    Writes only when the integer percent changes; best-effort, never raises."""
+    last_percent: int | None = None
+
+    def report(done: int, total: int) -> None:
+        nonlocal last_percent
+        payload = crud_ingestions.progress_payload(done, total)
+        if payload is None or payload["percent"] == last_percent:
+            return
+        last_percent = payload["percent"]
+        try:
+            crud_ingestions.set_progress(source.agent_id, source.chat_id, source.name, payload)
+        except Exception as e:  # noqa: BLE001 - progress is best effort and must never break ingestion
+            log.debug(f"Ingestion progress update failed for {source.name}: {e}")
+
+    return report
+
+
 def _stream_pdf_documents(
     source: str,
     pdf_source: bytes | str | os.PathLike[str],
@@ -250,10 +270,13 @@ def _stream_pdf_documents(
     Runs synchronously (off the event loop via ``run_in_ingestion_executor``). Each image is staged immediately via
     ``transaction.write_image`` and the returned entries carry no bytes/base64."""
     sink = transaction if transaction is not None else _NullPageSink()
+    on_progress = getattr(transaction, "on_progress", None) if transaction is not None else None
     page_docs: List[Document] = []
     image_entries: List[Dict] = []
     image_index = 0
-    for output in stream_pdf_pages(pdf_source, provider, sink, metadata={"source": source}):
+    for output in stream_pdf_pages(
+        pdf_source, provider, sink, metadata={"source": source}, on_progress=on_progress,
+    ):
         page_docs.extend(output.documents)
         for image in output.images:
             data = image.get("image_bytes")
@@ -1449,6 +1472,7 @@ class RabbitHole:
         page_artifacts = requires_page_artifacts(content_type)
         transaction = chunks.ArtifactTransaction(
             file_manager, source.agent_id, source.chat_id, source.name, page_artifacts=page_artifacts,
+            on_progress=_page_progress_reporter(source),
         )
         try:
             docs, images = await self._parse_to_docs(
@@ -2230,8 +2254,11 @@ class RabbitHole:
     ) -> None:
         """Stage the page PDF artifacts of a converted document without parsing its text/images."""
         sink = transaction if transaction is not None else _NullPageSink()
+        on_progress = getattr(transaction, "on_progress", None) if transaction is not None else None
         await run_in_ingestion_executor(
-            lambda: list(stream_pdf_pages(pdf_path, _NoopPdfProvider(), sink, metadata={"source": source}))
+            lambda: list(stream_pdf_pages(
+                pdf_path, _NoopPdfProvider(), sink, metadata={"source": source}, on_progress=on_progress,
+            ))
         )
 
     async def _parse_pdf_streaming(
