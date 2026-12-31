@@ -1,4 +1,5 @@
 from typing import List, Dict, Any
+from fastapi import Query
 from pydantic import BaseModel, Field, model_validator
 
 from cat import (
@@ -12,6 +13,7 @@ from cat import (
 )
 from cat.db.cruds import conversations as crud_conversations
 from cat.exceptions import CustomValidationException, CustomNotFoundException
+from cat.services.memory.why_compaction import compact_why_dict
 
 
 class DeleteConversationHistoryResponse(BaseModel):
@@ -20,6 +22,37 @@ class DeleteConversationHistoryResponse(BaseModel):
 
 class GetConversationHistoryResponse(BaseModel):
     history: List[ConversationMessage]
+    total: int = 0
+    has_more: bool = False
+
+
+def compact_history_messages(history: list[ConversationMessage]) -> list[ConversationMessage]:
+    """Return copies of history messages with ``why.memory`` compacted to citation refs.
+
+    Handles both Pydantic ``ConversationMessage`` instances and legacy dicts.
+    The stored history is never mutated.
+    """
+    compacted: list[ConversationMessage] = []
+    for message in history:
+        if isinstance(message, dict):
+            data = dict(message)
+        else:
+            data = message.model_dump()
+
+        content = data.get("content")
+        if isinstance(content, BaseModel):
+            content = content.model_dump()
+        if isinstance(content, dict):
+            content = dict(content)
+            why = content.get("why")
+            if isinstance(why, BaseModel):
+                why = why.model_dump()
+            if isinstance(why, dict):
+                content["why"] = compact_why_dict(why)
+            data["content"] = content
+
+        compacted.append(ConversationMessage(**data))
+    return compacted
 
 
 class PutConversationAttributes(BaseModel):
@@ -82,13 +115,24 @@ async def delete_conversation(
 )
 async def get_conversation_history(
     chat_id: str,
+    limit: int | None = Query(default=None, ge=1, le=200),
+    before: float | None = Query(default=None),
+    compact: bool = Query(default=False),
     info: AuthorizedInfo = check_permissions(AuthResource.MEMORY, AuthPermission.READ),
 ) -> GetConversationHistoryResponse:
     """Get the specified user's conversation history from working memory"""
     stray_cat = info.stray_cat
     if stray_cat is None:
         raise CustomNotFoundException(f"Conversation '{chat_id}' not found")
-    return GetConversationHistoryResponse(history=stray_cat.working_memory.history)
+
+    all_history = stray_cat.working_memory.history or []
+    total = len(all_history)
+    filtered = [m for m in all_history if before is None or m.when < before]
+    page = filtered[-limit:] if limit else filtered
+    has_more = len(filtered) > len(page)
+    if compact:
+        page = compact_history_messages(page)
+    return GetConversationHistoryResponse(history=page, total=total, has_more=has_more)
 
 
 # GET conversation attributes
