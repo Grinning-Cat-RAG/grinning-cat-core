@@ -7,10 +7,10 @@ dependencies = [
     "bs4==0.0.2",
     "cffi==2.0.0",
     "charset-normalizer==3.4.5",
-    "cryptography==46.0.5",
+    "cryptography==51.0.1",
     "pdfminer.six[image]==20260107",
     "pycparser==3.0",
     "pymupdf==1.28.2",
-    "soupsieve==2.9.2",
+    "soupsieve==4.1.6",
     "typing-extensions==4.15.0",
 ]
