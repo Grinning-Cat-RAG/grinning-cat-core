@@ -206,6 +206,16 @@ WORKDIR /app
 # Application, virtualenv, plugin hashes and NLTK data — owned by the runtime user
 COPY --from=builder --chown=nonroot:nonroot /app /app
 
+# Drop the base image's setuptools copy (dist-packages) and pip's vendored
+# CycloneDX SBOM: Docker Scout reads the SBOM and reports a stale setuptools
+# 70.3.0 that is not actually installed. Ensure the venv's setuptools is
+# >=84.1.0 (CVE-2025-47273 / CVE-2026-59890).
+RUN BASE_SETUPTOOLS="$(/usr/bin/python3 -c "import importlib.metadata as m; print(m.distribution('setuptools')._path)")" && \
+    echo "Removing base setuptools: $BASE_SETUPTOOLS" && \
+    rm -rf "$BASE_SETUPTOOLS" "$(dirname "$BASE_SETUPTOOLS")/setuptools" && \
+    rm -f /usr/lib/python3/dist-packages/pip/_vendor/bom.cdx.json && \
+    uv pip install --python /app/.venv/bin/python 'setuptools>=84.1.0'
+
 # Fresh source + data + migrations + entrypoint
 COPY --chown=nonroot:nonroot ./cat ./cat
 COPY --chown=nonroot:nonroot ./data ./data
