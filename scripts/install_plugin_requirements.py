@@ -67,7 +67,14 @@ def root_requires_python():
         return tomllib.load(f).get("project", {}).get("requires-python", ">=3.11,<3.14")
 
 
-def merged_pyproject(dependencies, constraints, requires_python):
+def root_override_dependencies():
+    if not os.path.exists(ROOT_PYPROJECT):
+        return []
+    with open(ROOT_PYPROJECT, "rb") as f:
+        return tomllib.load(f).get("tool", {}).get("uv", {}).get("override-dependencies", [])
+
+
+def merged_pyproject(dependencies, constraints, requires_python, overrides):
     platform_marker = json.dumps(f"sys_platform == '{sys.platform}'")
     lines = [
         "[project]",
@@ -88,6 +95,11 @@ def merged_pyproject(dependencies, constraints, requires_python):
         "constraint-dependencies = [",
     ]
     lines += [f"    {json.dumps(c)}," for c in constraints]
+    lines += [
+        "]",
+        "override-dependencies = [",
+    ]
+    lines += [f"    {json.dumps(o)}," for o in overrides]
     lines += ["]", ""]
     return "\n".join(lines)
 
@@ -99,7 +111,12 @@ def main():
         return
 
     constraints = root_lock_constraints()
-    text = merged_pyproject(dependencies, constraints, root_requires_python())
+    text = merged_pyproject(
+        dependencies,
+        constraints,
+        root_requires_python(),
+        root_override_dependencies(),
+    )
     env = {**os.environ, "VIRTUAL_ENV": os.path.join(os.getcwd(), ".venv")}
 
     with tempfile.TemporaryDirectory() as tmp_dir:
