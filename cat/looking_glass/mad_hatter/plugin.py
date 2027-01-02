@@ -358,6 +358,17 @@ class Plugin:
             if "version" in pkg
         ]
 
+    @classmethod
+    def _root_override_dependencies(cls) -> List[str]:
+        """The root project's `[tool.uv] override-dependencies`, so a plugin's
+        dependency resolution applies the same overrides as the build-time
+        install (scripts/install_plugin_requirements.py)."""
+        root_pyproject = os.path.join(get_project_path(), "pyproject.toml")
+        if not os.path.exists(root_pyproject):
+            return []
+        with open(root_pyproject, "rb") as f:
+            return tomli.load(f).get("tool", {}).get("uv", {}).get("override-dependencies", [])
+
     def _other_plugins_constraints(self, pinned: set[str]) -> List[str]:
         """PEP 508 constraints pinning the packages locked by the other
         installed plugins (their uv.lock), except the ones in *pinned* (the
@@ -596,6 +607,11 @@ class Plugin:
         uv = tool.setdefault("uv", tomlkit.table())
         uv.pop("dev-dependencies", None)
         uv["constraint-dependencies"] = list(uv.get("constraint-dependencies", [])) + constraints
+        uv["override-dependencies"] = list(uv.get("override-dependencies", [])) + self._root_override_dependencies()
+        # Resolve only the current platform, like the build-time install: a universal lock also spans platforms the
+        # image never runs on (e.g. win32), where unrelated plugins' dependencies can be unsatisfiable.
+        if "environments" not in uv:
+            uv["environments"] = [f"sys_platform == '{sys.platform}'"]
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             with open(os.path.join(tmp_dir, "pyproject.toml"), "w") as f:
